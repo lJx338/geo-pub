@@ -63,7 +63,7 @@ try {
     return bounds;
   }
 
-  const platforms = ['wechat', 'baijia', 'toutiao', 'zhihu', 'penguin', 'sohu', 'netease', 'lieju'];
+  const platforms = ['wechat', 'baijia', 'toutiao', 'zhihu', 'penguin', 'sohu', 'netease', 'lieju', 'douyin'];
   for (const platform of platforms) {
     await main.evaluate((window) => window.minimize());
     await eventually(async () => assert.equal(await main.evaluate((window) => window.isMinimized()), true));

@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { build } from 'esbuild';
+import { _electron as electron } from 'playwright';
+
+const directory = await mkdtemp(join(tmpdir(), 'geo-douyin-'));
+const fixture = await readFile('tests/fixtures/douyin-editor.html');
+const server = createServer((_, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(fixture); });
+await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+const url = 'http://127.0.0.1:' + server.address().port;
+const entry = join(directory,'main.cjs');
+const launch = () => electron.launch({args:[entry], executablePath:resolve('node_modules/electron/dist',process.platform === 'darwin' ? 'Electron.app/Contents/MacOS/Electron' : process.platform === 'win32' ? 'electron.exe' : 'electron')});
+let app;
+try {
+  const adapter = join(directory,'adapter.cjs');
+  await build({stdin:{contents:"export * from './src/main/douyin-adapter.ts'; export * from './src/main/douyin-management.ts';",resolveDir:process.cwd()},outfile:adapter,bundle:true,platform:'node',external:['electron']});
+  const sessions = join(directory,'sessions.cjs');
+  await build({entryPoints:['src/main/platform-sessions.ts'],outfile:sessions,bundle:true,platform:'node',external:['electron']});
+  await writeFile(entry,`const {app,BrowserWindow} = require('electron');
+    app.setPath('userData',${JSON.stringify(directory)});
+    global.adapter=require(${JSON.stringify(adapter)});
+    global.partition=require(${JSON.stringify(sessions)}).platformPartitionName;
+    app.whenReady().then(()=>new BrowserWindow({show:false}).loadURL('about:blank'));`);
+  app = await launch();
+  const win = await app.firstWindow();
+  const image = resolve('build/icon.png');
+  const doc = {title:'测试图文',blocks:[{type:'paragraph',text:'测试段落'},{type:'heading',level:2,text:'测试标题'}],tags:['测试']};
+  const fill = (contentType,scenario='ok',document=doc) => app.evaluate(({BrowserWindow},args) =>
+    global.adapter.fillDouyinDraft(BrowserWindow.getAllWindows()[0].webContents,args.document,args.image,{contentType:args.contentType,aiGenerated:true,musicQuery:'轻音乐'},
+      {companyName:'同名公司',serviceArea:'',industry:'',materialPath:async ()=>args.second},args.entry),
+    {document,image,second:resolve('build/appx/Square44x44Logo.png'),contentType,entry:url+'/?scenario='+scenario});
+  const publish = () => app.evaluate(({BrowserWindow},args) =>
+    global.adapter.publishDouyinDraft(BrowserWindow.getAllWindows()[0].webContents,args.title,args.url),{title:doc.title,url});
+  const match = (kind, choices, query, area) => app.evaluate((_, args) =>
+    global.adapter.selectDouyinOption(...args), [kind, choices, query, area]);
+  assert.equal(await match('location', ['同名公司\n甲市','同名公司\n乙市'], '同名公司', '乙市'), '同名公司\n乙市');
+  assert.equal(await match('location', ['同名公司\n甲市'], '同名公司', '乙市'), undefined);
+  assert.equal(await match('music', ['舒缓节奏\n作者'], '舒缓', ''), '舒缓节奏\n作者');
+  const photo = await fill('image_text','signed',{...doc,blocks:[...doc.blocks,{type:'image',materialId:'second'}]});
+  assert.equal(photo.imageCount,2);
+  assert.equal(photo.music,'舒缓轻音乐');
+  assert.match(photo.location,/已跳过/);
+  assert.equal(await win.evaluate(()=>window.submissions || 0),0);
+  assert.match((await publish()).message,/已提交审核/);
+  const unmatchedMusic = await fill('image_text','no-music');
+  assert.match(unmatchedMusic.music,/没有可信匹配/);
+  const missingMusic = await publish();
+  assert.equal(missingMusic.status,'action_required');
+  assert.equal(missingMusic.errorCode,'DOUYIN_MUSIC_REQUIRED');
+  assert.equal(missingMusic.primaryClicked,false);
+  assert.equal(await win.evaluate(()=>window.submissions || 0),0);
+
+  await fill('image_text');
+  await win.locator('#selected-music').evaluate(element => { element.textContent = ''; });
+  assert.equal((await publish()).errorCode,'DOUYIN_MUSIC_REQUIRED');
+  assert.equal(await win.evaluate(()=>window.submissions || 0),0);
+  const article = await fill('article');
+  assert.equal(article.verified,true);
+  assert.equal(article.music,'舒缓轻音乐');
+  assert.match((await publish()).message,/已提交审核/);
+
+  const articleWithoutMusic = await fill('article','no-music');
+  assert.match(articleWithoutMusic.music,/没有可信匹配/);
+  const blockedArticle = await publish();
+  assert.equal(blockedArticle.errorCode,'DOUYIN_MUSIC_REQUIRED');
+  assert.equal(blockedArticle.primaryClicked,false);
+  assert.equal(await win.evaluate(()=>window.submissions || 0),0);
+
+  assert.equal((await fill('article','lost')).music,'舒缓轻音乐');
+  assert.equal((await publish()).status,'result_uncertain');
+  assert.equal(await win.evaluate(()=>window.submissions),1);
+  await fill('image_text', 'redirect');
+  const managementReceipt = await publish();
+  assert.equal(managementReceipt.status, 'success');
+  assert.equal(managementReceipt.stage, 'management_verified');
+  assert.equal(managementReceipt.douyinWork.state, 'published');
+  assert.equal(managementReceipt.message, '已发布');
+  const checkManagement = (contentType, from, to, lookupTitle = doc.title) => app.evaluate(({BrowserWindow}, args) =>
+    global.adapter.recheckDouyinWork(BrowserWindow.getAllWindows()[0].webContents, args.url, args.lookup),
+    {url, lookup:{title:lookupTitle, contentType, from, to}});
+  const minute = Date.parse(managementReceipt.douyinWork.submittedAt);
+  assert.equal((await checkManagement('image_text', minute, minute + 60_000)).state, 'published');
+  const readManagement = (contentType, from, to) => app.evaluate(({BrowserWindow}, args) =>
+    global.adapter.readDouyinWork(BrowserWindow.getAllWindows()[0].webContents, args.url, args.lookup),
+    {url, lookup:{title:doc.title, contentType, from, to}});
+  assert.deepEqual((await readManagement('article', minute, minute + 60_000)).receipts, []);
+  assert.deepEqual((await readManagement('image_text', minute - 60_000, minute)).receipts, []);
+  await fill('article', 'redirect-review');
+  const reviewReceipt = await publish();
+  assert.equal(reviewReceipt.douyinWork.state, 'in_review');
+  assert.equal(reviewReceipt.message, '已提交审核');
+  await fill('article', 'success-toast');
+  const toastReceipt = await publish();
+  assert.equal(toastReceipt.douyinWork.state, 'published');
+  assert.equal(toastReceipt.message, '已发布');
+  await assert.rejects(fill('article','forbidden'),/PERMISSION_REQUIRED/);
+  await assert.rejects(fill('image_text','reject'),/UPLOAD_FAILED/);
+  await assert.rejects(fill('image_text','ok',{...doc,title:'字'.repeat(21)}),/20/);
+  await assert.rejects(fill('image_text','ok',{...doc,blocks:Array(36).fill({type:'image',materialId:'x'})}),/35/);
+
+  await app.evaluate(async ({session}, url) => {
+    const first = session.fromPartition(global.partition('first','douyin'));
+    await first.cookies.set({url,name:'test-only',value:'fixture',expirationDate:Date.now()/1000+3600});
+    await first.cookies.flushStore();
+    const other = session.fromPartition(global.partition('second','douyin'));
+    if ((await other.cookies.get({url})).length) throw Error('customer sessions overlap');
+  }, url);
+  await app.close();
+  app = await launch();
+  await app.firstWindow();
+  const counts = await app.evaluate(async ({session},url) => Promise.all(['first','second'].map(async id =>
+    (await session.fromPartition(global.partition(id,'douyin')).cookies.get({url,name:'test-only'})).length)),url);
+  assert.deepEqual(counts,[1,0]);
+  console.log('Douyin local editor flows, submission receipts, fail-closed paths and session restart passed');
+} finally {
+  await app?.close();
+  await new Promise(resolve=>server.close(resolve));
+  await rm(directory,{recursive:true,force:true});
+}

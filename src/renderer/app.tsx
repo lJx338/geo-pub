@@ -1,13 +1,15 @@
+import { douyinPhotoIssue } from '../shared/douyin.js';
 import { distributionInputIssues } from '../shared/distribution-requirements.js';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AlertTriangle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BookOpen, Boxes, BriefcaseBusiness, Building2, CheckCircle2, ChevronDown, CircleAlert, Clock3, Copy, Download, Eye, FileText, FolderOpen, Globe2, ImagePlus, KeyRound, LayoutDashboard, Link2, ListChecks, LogIn, MessageSquareText, PackageOpen, Pencil, Plus, Power, RefreshCw, Rocket, Search, Send, Settings2, ShieldCheck, Sparkles, Tag, Trash2, Upload, UserRound, UsersRound, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { Badge, Button, Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle, Empty, Field, FieldGroup, Progress, Spinner, Switch } from './components/ui.js';
 import { friendlyProjectSaveError, projectProfileFields, validateProjectProfile, type ProjectProfileField, type ProjectProfileIssue } from '../shared/project-profile.js';
-import { defaultBaijiaSettings, type BaijiaSettings } from '../shared/platform-settings.js';
+import { defaultBaijiaSettings, defaultDouyinContentType, resolveDouyinDistributionOptions, type BaijiaSettings, type DouyinContentType } from '../shared/platform-settings.js';
 import { articleDocumentSchema, type ArticleBlock, type ArticleDocument } from '../shared/article-document.js';
 import { buildDistributionDiagnosis } from '../shared/distribution-diagnostics.js';
 import type { ContentRepairNotice } from '../main/content-repair.js';
+import type { Project } from '../main/project-store.js';
 import { ContentRepairBanner } from './components/content-repair-notice.js';
 import type { LaunchAtLoginStatus } from '../shared/protocol.js';
 import { LiejuSettingsDialog } from './components/lieju-settings.js';
@@ -22,8 +24,9 @@ if (!window.geoPublisher) {
 const appName = window.geoPublisher.appName;
 document.title = appName;
 
-const platforms = [['baijia', '百家号'], ['toutiao', '头条号'], ['zhihu', '知乎'], ['penguin', '企鹅号'], ['sohu', '搜狐号'], ['netease', '网易号'], ['wechat', '微信公众号'], ['lieju', '列举网']] as const;
+const platforms = [['baijia', '百家号'], ['toutiao', '头条号'], ['zhihu', '知乎'], ['penguin', '企鹅号'], ['sohu', '搜狐号'], ['netease', '网易号'], ['wechat', '微信公众号'], ['lieju', '列举网'], ['douyin', '抖音创作者中心']] as const;
 const platformLabels = Object.fromEntries(platforms) as Record<string, string>;
+const douyinContentTypeLabels: Record<DouyinContentType, string> = { image_text: '图文', article: '文章' };
 const contentStatusLabels: Record<string, string> = { draft: '草稿', ready: '待分发', published: '已发布', active: '已整理', pending_analysis: '待整理', approved: '待使用', used: '已使用', pending_review: '待确认', paused: '已暂停', reserved: '生成中', failed: '失败' };
 const articleTypeLabels: Record<string, string> = { eeat: '专业权威型', question: '问题解答型', case: '案例型', pitfall: '避坑型', recommendation: '推荐选型', operation: '操作指南', seven_dimension: '七大维度', b2b_four_step: 'B2B 决策型' };
 const materialCategoryLabels: Record<string, string> = { image: '图片', product: '产品', equipment: '设备', factory: '工厂', case: '案例', credential: '资质', team: '团队', brand: '品牌', other: '其他' };
@@ -186,8 +189,8 @@ function View({ view, project, projects, status, items, articles, topics, materi
   if (view === 'overview') return <><div className="hero-row"><div><p className="eyebrow">当前客户项目</p><h2 id="current-project-title">{project.name}</h2><p className="muted" id="current-project-company">{project.companyName || '未填写公司全称'} · {project.industry || '未填写行业'}</p></div><Button variant="outline" icon={Send} onClick={() => setView('distribution')}>进入分发</Button></div><div className="stat-grid"><Stat icon={FileText} label="文章" value={contentCounts.article ?? articles.length}/><Stat icon={ListChecks} label="选题" value={contentCounts.topic ?? topics.length}/><Stat icon={Boxes} label="素材" value={contentCounts.material ?? materials.length}/><Stat icon={Globe2} label="平台" value={platforms.length}/></div><Card><div className="card-head"><div><h3>平台账号</h3><p>每个客户项目分别保存平台登录状态。</p></div><Button variant="ghost" onClick={() => setView('accounts')}>查看全部</Button></div><div className="platform-grid">{platforms.map(([id,label]) => <button data-platform={id} key={id} onClick={() => openPlatform(id)} className="platform-tile"><span className="platform-dot"/><strong>{label}</strong><small>打开登录页</small></button>)}</div></Card></>;
   if (view === 'projects') return <Card><div className="card-head"><div><h3>客户项目</h3><p>每个项目都有独立的账号、资料和内容库。</p></div><Button icon={Plus} disabled={busy} onClick={() => edit({ name: '', companyName: '', industry: '' })}>新建项目</Button></div>{projects.length ? <div className="item-list">{projects.map((p:any) => <div className="item-row project-row" key={p.id}><span className="project-avatar"><UserRound size={15}/></span><span><strong>{p.name}</strong><small>{p.companyName || '未填写公司全称'}</small></span><div className="project-row-actions">{p.id === project?.id ? <Badge tone="success">当前项目</Badge> : <Button variant="outline" disabled={busy} onClick={() => void switchProject(p.id)}>切换</Button>}<Button variant="ghost" icon={Pencil} disabled={busy} onClick={() => edit(p)}>编辑</Button><Button variant="ghost" icon={Trash2} disabled={busy} onClick={() => void deleteProject(p)}>删除</Button></div></div>)}</div> : <Empty icon={UsersRound} title="暂无客户项目" description="创建第一个客户项目后即可配置平台账号。"/>}</Card>;
   if (view === 'content') return <ContentCenter project={project} items={items} materials={materials} topics={topics} articles={articles} contentCounts={contentCounts} busy={busy} refresh={refresh} notify={notify} initialTab={contentTab}/>;
-  if (view === 'distribution') return <DistributionView project={project} articles={articles} distributions={distributions} status={status} busy={busy} refresh={refresh} notify={notify} openPlatform={openPlatform}/>;
-  if (view === 'accounts') return <AccountsView project={project} busy={busy} openPlatform={openPlatform} refresh={refresh} notify={notify}/>;
+  if (view === 'distribution') return <DistributionView key={project.id} project={project} articles={articles} distributions={distributions} status={status} busy={busy} refresh={refresh} notify={notify} openPlatform={openPlatform}/>;
+  if (view === 'accounts') return <AccountsView key={project.id} project={project} busy={busy} openPlatform={openPlatform} refresh={refresh} notify={notify}/>;
   if (view === 'guide') return <GuideView project={project} workBuddy={workBuddy} setView={setView} openContent={openContent} connect={connect} notify={notify}/>;
   return <SettingsView project={project} busy={busy} refresh={refresh} status={status} workBuddy={workBuddy} setWorkBuddy={setWorkBuddy} update={update} setUpdate={setUpdate} connect={connect} notify={notify} />;
 }
@@ -230,7 +233,7 @@ function GuideView({ project, workBuddy, setView, openContent, connect, notify }
       prompt: `请整理 ${appName} 当前客户项目中所有待整理的图片素材。识别每张图片的主体、适用场景和可用方式，区分产品、设备、工厂、案例、资质、团队或品牌素材，并保存整理结果。不要重新识别已经整理过的图片。完成后告诉我整理了多少张、各有多少类。`,
     },
     {
-      number: '5', title: '生成选题和各平台文章', badge: '内容准备', description: '同一个选题，为八个平台分别写一篇，包含微信公众号和列举网；也可以指定只写部分平台。',
+      number: '5', title: '生成选题和各平台文章', badge: '内容准备', description: '同一个选题，按目标平台分别写新稿，抖音可选图文或文章；也可以指定只写部分平台。',
       prompt: `请基于 ${appName} 当前客户项目的公司资料和已整理素材，生成未来 7 天的选题，每天 1 个，共 7 个。每条标题只保留一个核心问题，避免空泛、重复和同义改写，检查通过后保存到选题池。然后锁定第一个可用选题，按各平台写作规则，为百家号、头条号、知乎、企鹅号、搜狐号、网易号、微信公众号和列举网分别独立写一篇，共 7 篇，全部关联同一选题并保存到内容中心。不要复制同一篇正文给不同平台，全部保存成功后只标记一次选题已使用。先不要填充，也不要发布。完成后告诉我选题标题及各平台文章标题。`,
     },
     {
@@ -264,7 +267,7 @@ function GuideView({ project, workBuddy, setView, openContent, connect, notify }
 
 这条任务只允许读取和修改上述项目的公司资料、图片素材、选题、文章和分发记录，只允许操作该项目对应的平台登录态。不要修改、读取或发布其他客户项目的内容和账号。
 
-请根据我在 WorkBuddy 中设置的平台和时间运行自动发布：所有目标平台共用同一个选题，按各平台规则分别生成并保存一篇文章，全部完成后只标记一次选题已使用。八个平台包含微信公众号和列举网；分发时选择各平台自己的文章版本，按平台串行执行。公众号只能调用 fill 保存并读回草稿，不调用 publish、不群发；列举网只能 fill，填好后由用户完成滑块和提交，记录为待手动发布；其他平台发布前先校验，发布后查询管理页核对。登录失效、验证码、风控、平台次数用完或项目上下文变化时，停止当前平台并说明原因。桌面端忙碌时不要抢占、等待或重复点击，直接报告 PUBLISHER_BUSY。结果不明确时只提醒人工核对，禁止再次点击发布。
+请根据我在 WorkBuddy 中设置的平台和时间运行自动发布：所有目标平台共用同一个选题，按各平台规则分别生成并保存一篇文章，全部完成后只标记一次选题已使用。抖音按选定形式传入 platformOptions.douyin.contentType；分发时选择各平台自己的文章版本，按平台串行执行。公众号只能调用 fill 保存并读回草稿，不调用 publish、不群发；列举网只能 fill，填好后由用户完成滑块和提交，记录为待手动发布；其他平台发布前先校验，发布后查询管理页核对。登录失效、验证码、风控、平台次数用完或项目上下文变化时，停止当前平台并说明原因。桌面端忙碌时不要抢占、等待或重复点击，直接报告 PUBLISHER_BUSY。结果不明确时只提醒人工核对，禁止再次点击发布。
 
 我会为每个客户项目分别创建一条自动化任务，请不要把多个客户合并到同一条任务中。`;
   return <div className="guide-page">
@@ -308,7 +311,19 @@ function GuideView({ project, workBuddy, setView, openContent, connect, notify }
 const distributionStatusLabels: Record<string, string> = { pending_manual: '已填充，待手动发布', running: '执行中', filled: '已填充', success: '发布成功', failed: '失败', action_required: '需人工处理', result_uncertain: '结果待确认' };
 const distributionStatusTones: Record<string, 'neutral' | 'success' | 'warning' | 'danger'> = { pending_manual: 'warning', running: 'warning', filled: 'success', success: 'success', failed: 'danger', action_required: 'warning', result_uncertain: 'warning' };
 
+function recordPlatformLabel(record: any): string {
+  if (record.platform === 'douyin') return record.payload?.contentType === 'image_text' ? '抖音图文' : '抖音文章';
+  return platformLabels[record.platform] || record.platform;
+}
+
 function distributionStatusLabel(record: any): string {
+  if (record.platform === 'douyin' && record.status === 'success') {
+    const evidence = record.payload?.evidence;
+    const state = evidence?.douyinWork?.state;
+    if (state === 'published') return '已发布';
+    if (state === 'in_review' || state === 'submitted' || /^(?:已提交审核|作品已提交审核|发布成功，审核中)[！!。]?(?:；|$)/.test(evidence?.message ?? '')) return '已提交';
+    return evidence?.message || '已提交';
+  }
   return record.platform === 'wechat' && record.status === 'filled' ? '草稿已保存' : distributionStatusLabels[record.status] || record.status;
 }
 
@@ -321,6 +336,7 @@ function DistributionView({ project, articles, distributions, status, busy, refr
   const history = [...distributions].sort((left: any, right: any) => String(right.updatedAt).localeCompare(String(left.updatedAt))).slice(0, 12);
   const openDraft = (article: any) => {
     const finalizedPlatforms = articlePublishPlatforms(article.id, distributions);
+    finalizedPlatforms.delete('douyin'); // The service checks the specific content version and format.
     const availablePlatforms = platforms.map(([id]) => id).filter((id) => !finalizedPlatforms.has(id));
     const preferredPlatform = availablePlatforms.includes(article.platform) ? article.platform : availablePlatforms[0];
     setDraft({
@@ -329,6 +345,8 @@ function DistributionView({ project, articles, distributions, status, busy, refr
       finalizedPlatforms: [...finalizedPlatforms],
       mode: 'fill',
       coverPath: String(article.payload?.coverPath || ''),
+      douyin: resolveDouyinDistributionOptions(project.publishingDefaults?.douyin, article.payload?.platformOptions?.douyin)
+        ?? { contentType: defaultDouyinContentType, aiGenerated: true },
       confirmPublish: false,
       running: false,
       records: [],
@@ -346,7 +364,10 @@ function DistributionView({ project, articles, distributions, status, busy, refr
       mode: draft.mode,
       coverPath: draft.coverPath,
       confirmPublish: draft.confirmPublish,
-      ...(draft.platforms.includes('wechat') ? { platformOptions: { wechat: { title: draft.wechatTitle.trim(), author: draft.wechatAuthor.trim(), expectedAppId: draft.wechatAppId } } } : {}),
+      platformOptions: {
+        ...(draft.platforms.includes('wechat') ? { wechat: { title: draft.wechatTitle.trim(), author: draft.wechatAuthor.trim(), expectedAppId: draft.wechatAppId } } : {}),
+        ...(draft.platforms.includes('douyin') ? { douyin: draft.douyin } : {}),
+      },
     };
     setDraft(null);
     try {
@@ -370,11 +391,18 @@ function DistributionView({ project, articles, distributions, status, busy, refr
       await refresh();
     } catch (error) { notify((error as Error).message, true); }
   };
+  const recheckDouyin = async (record: any) => {
+    try {
+      const result = await window.geoPublisher.douyinRecheck(project.id, record.id);
+      notify(result.matched ? `抖音作品${distributionStatusLabel(result.record)}` : '暂未在抖音作品管理找到唯一匹配的作品', !result.matched);
+      await refresh();
+    } catch (error) { notify((error as Error).message, true); }
+  };
   return <div className="distribution-layout">
     <Card><div className="card-head"><div><h3>待首次发布</h3><p>本次选择的平台全部成功后，文章会进入下方已完成区域。</p></div><Badge tone={busy ? 'warning' : 'neutral'}>{busy ? '任务执行中' : `${readyArticles.length} 篇`}</Badge></div>{readyArticles.length ? <div className="item-list">{readyArticles.map((article: any) => <div className="item-row distribution-article-row" key={article.id}><FileText size={16}/><span><strong>{article.title || '未命名文章'}</strong><small>尚未发布 · {article.payload?.document?.blocks?.length || 0} 段内容</small></span><Button variant="outline" disabled={busy} icon={Send} onClick={() => openDraft(article)}>配置分发</Button></div>)}</div> : <Empty icon={Send} title="没有待首次发布的文章" description="发布成功的文章会移入下方，仍可继续分发到其他平台。"/>}
       {completedArticles.length > 0 && <section className="completed-distributions"><div className="section-head"><div><strong>已完成</strong><p>客户本次只发布一个平台也算完成，之后仍可继续分发。</p></div><Badge tone="success">{completedArticles.length} 篇</Badge></div><div className="item-list">{completedArticles.map((article: any) => { const published = articlePublishPlatforms(article.id, distributions, ['success']); const unavailable = articlePublishPlatforms(article.id, distributions); return <div className="item-row distribution-article-row" key={article.id}><CheckCircle2 size={16}/><span><strong>{article.title || '未命名文章'}</strong><small>已发布至 {[...published].map((id) => platformLabels[id] || id).join('、')} · 还有 {Math.max(0, platforms.length - unavailable.size)} 个平台可选</small></span><Button variant="outline" disabled={busy || unavailable.size >= platforms.length} icon={Send} onClick={() => openDraft(article)}>{unavailable.size >= platforms.length ? '全部完成' : '继续分发'}</Button></div>; })}</div></section>}
     </Card>
-    <Card><div className="card-head"><div><h3>最近分发记录</h3><p>每个平台独立留存结果，失败不会覆盖其他平台。</p></div>{history.length > 0 && <Badge>{history.length} 条</Badge>}</div>{busy ? <div className="running"><Spinner/><strong>{platformLabels[status.executingPlatform] || '平台'}正在执行</strong><p>任务会按选择顺序逐个平台处理。</p></div> : history.length ? <div className="distribution-history">{history.map((record: any) => <div className="distribution-history-row" key={record.id}><span className="distribution-history-icon">{record.status === 'failed' || (record.platform === 'wechat' && ['action_required', 'result_uncertain'].includes(record.status)) ? <CircleAlert size={15}/> : record.status === 'running' ? <Clock3 size={15}/> : <CheckCircle2 size={15}/>}</span><div><strong>{platformLabels[record.platform] || record.platform} · {record.title}</strong><p>{record.platform === 'wechat' ? '保存草稿' : record.payload?.mode === 'publish' ? '真实发布' : '仅填充'} · {new Date(record.updatedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</p>{record.platform === 'wechat' ? (record.payload?.error?.message || record.payload?.evidence?.message) && <small style={{ color: record.status === 'filled' ? '#027a48' : undefined }}>{String(record.payload?.error?.message || record.payload?.evidence?.message).replace(/WECHAT_[A-Z_]+:\s*/g, '')}</small> : record.payload?.error?.message && <small>{record.payload.error.message}</small>}</div><Badge tone={distributionStatusTones[record.status] || 'neutral'}>{distributionStatusLabel(record)}</Badge>{record.platform === 'wechat' && record.payload?.evidence?.mediaId && <Button variant="ghost" disabled={busy} onClick={() => void recheckWechat(record)}>重新核对</Button>}{record.platform === 'lieju' && record.status === 'pending_manual' && <Button variant="outline" disabled={busy} onClick={() => openPlatform('lieju')}>打开列举网</Button>}{!['success', 'filled', 'running', 'pending_manual'].includes(record.status) && <Button type="button" variant="ghost" icon={Search} onClick={() => setDiagnosisRecord(record)}>诊断</Button>}</div>)}</div> : <Empty icon={Clock3} title="还没有分发记录" description="完成一次填充或发布后，这里会显示各平台结果。"/>}</Card>
+    <Card><div className="card-head"><div><h3>最近分发记录</h3><p>每个平台独立留存结果，失败不会覆盖其他平台。</p></div>{history.length > 0 && <Badge>{history.length} 条</Badge>}</div>{busy ? <div className="running"><Spinner/><strong>{platformLabels[status.executingPlatform] || '平台'}正在执行</strong><p>任务会按选择顺序逐个平台处理。</p></div> : history.length ? <div className="distribution-history">{history.map((record: any) => <div className="distribution-history-row" key={record.id}><span className="distribution-history-icon">{record.status === 'failed' || (['wechat', 'douyin'].includes(record.platform) && ['action_required', 'result_uncertain'].includes(record.status)) ? <CircleAlert size={15}/> : record.status === 'running' ? <Clock3 size={15}/> : <CheckCircle2 size={15}/>}</span><div><strong>{recordPlatformLabel(record)} · {record.title}</strong><p>{record.platform === 'wechat' ? '保存草稿' : record.payload?.mode === 'publish' ? '真实发布' : '仅填充'} · {new Date(record.payload?.completedAt || record.updatedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</p>{record.platform === 'douyin' && record.payload?.evidence?.music && <small className="distribution-history-note">配乐：{record.payload.evidence.music}{record.payload.evidence.location && ` · 位置：${record.payload.evidence.location}`}</small>}{record.platform === 'wechat' ? (record.payload?.error?.message || record.payload?.evidence?.message) && <small style={{ color: record.status === 'filled' ? '#027a48' : undefined }}>{String(record.payload?.error?.message || record.payload?.evidence?.message).replace(/WECHAT_[A-Z_]+:\s*/g, '')}</small> : record.payload?.error?.message && <small>{record.payload.error.message}</small>}</div><Badge tone={distributionStatusTones[record.status] || 'neutral'}>{distributionStatusLabel(record)}</Badge>{record.platform === 'wechat' && record.payload?.evidence?.mediaId && <Button variant="ghost" disabled={busy} onClick={() => void recheckWechat(record)}>重新核对</Button>}{record.platform === 'douyin' && record.payload?.mode === 'publish' && ['action_required', 'result_uncertain'].includes(record.status) && <Button variant="ghost" disabled={busy} onClick={() => void recheckDouyin(record)}>重新核对</Button>}{record.platform === 'lieju' && record.status === 'pending_manual' && <Button variant="outline" disabled={busy} onClick={() => openPlatform('lieju')}>打开列举网</Button>}{!['success', 'filled', 'running', 'pending_manual'].includes(record.status) && <Button type="button" variant="ghost" icon={Search} onClick={() => setDiagnosisRecord(record)}>诊断</Button>}</div>)}</div> : <Empty icon={Clock3} title="还没有分发记录" description="完成一次填充或发布后，这里会显示各平台结果。"/>}</Card>
     {draft && <DistributionDialog key={project.id} project={project} draft={draft} setDraft={setDraft} busy={busy} status={status} run={run} onClose={() => !draft.running && setDraft(null)}/>}
     {diagnosisRecord && <DistributionDiagnosisDialog project={project} record={diagnosisRecord} notify={notify} onClose={() => setDiagnosisRecord(null)}/>}
   </div>;
@@ -398,7 +426,7 @@ function DistributionDiagnosisDialog({ project, record, notify, onClose }: { pro
   };
   return <dialog ref={dialogRef} className="distribution-diagnosis-dialog" aria-labelledby="distribution-diagnosis-title" onCancel={(event) => { event.preventDefault(); onClose(); }}>
     <div className="distribution-diagnosis-layout">
-      <header className="distribution-diagnosis-head"><div><p className="eyebrow">发布诊断</p><h2 id="distribution-diagnosis-title">{diagnosis.title}</h2><p>{record.title || '未命名文章'} · {platformLabels[record.platform] || record.platform}</p></div><Button type="button" variant="ghost" icon={X} onClick={onClose} aria-label="关闭发布诊断" /></header>
+      <header className="distribution-diagnosis-head"><div><p className="eyebrow">发布诊断</p><h2 id="distribution-diagnosis-title">{diagnosis.title}</h2><p>{record.title || '未命名文章'} · {recordPlatformLabel(record)}</p></div><Button type="button" variant="ghost" icon={X} onClick={onClose} aria-label="关闭发布诊断" /></header>
       <div className="distribution-diagnosis-body"><div className="distribution-diagnosis-status"><Badge tone={diagnosis.tone}>{distributionStatusLabels[record.status] || record.status || '未知状态'}</Badge><strong>{diagnosis.summary}</strong></div><section><h3>下一步</h3><p>{diagnosis.nextAction}</p></section><section><h3>重试规则</h3><p>{diagnosis.retry}</p></section><section><h3>执行证据</h3><ul>{diagnosis.evidence.map((item) => <li key={item}>{item}</li>)}</ul></section></div>
       <footer className="distribution-diagnosis-foot"><Button type="button" variant="outline" icon={PackageOpen} onClick={() => void exportDiagnostic()}>导出诊断</Button><Button type="button" onClick={onClose}>关闭</Button></footer>
     </div>
@@ -418,7 +446,8 @@ function DistributionDialog({ project, draft, setDraft, busy, status, run, onClo
   const finalizedPlatforms = new Set<string>(draft.finalizedPlatforms || []);
   const inputIssues = distributionInputIssues(draft.platforms, draft.article.payload?.document?.tags || [], draft.coverPath || '');
   const titleTooLong = draft.platforms.includes('toutiao') && [...String(draft.article.payload?.document?.title || draft.article.title)].length > 30;
-  const canRun = (!hasLieju || (liejuReady && !liejuTitleInvalid && draft.mode === 'fill')) && draft.platforms.length > 0 && inputIssues.length === 0 && !titleTooLong && !wechatTitleInvalid && (!hasWechat || (!!draft.wechatAppId && draft.mode === 'fill')) && (draft.mode !== 'publish' || draft.confirmPublish) && !draft.running && !busy;
+  const photoIssue = draft.platforms.includes('douyin') && draft.douyin.contentType === 'image_text' ? douyinPhotoIssue(draft.article.payload.document) : null;
+  const canRun = !photoIssue && (!hasLieju || (liejuReady && !liejuTitleInvalid && draft.mode === 'fill')) && draft.platforms.length > 0 && inputIssues.length === 0 && !titleTooLong && !wechatTitleInvalid && (!hasWechat || (!!draft.wechatAppId && draft.mode === 'fill')) && (draft.mode !== 'publish' || draft.confirmPublish) && !draft.running && !busy;
   useEffect(() => {
     if (!hasWechat) return;
     let canceled = false;
@@ -451,10 +480,14 @@ function DistributionDialog({ project, draft, setDraft, busy, status, run, onClo
         <section className="distribution-section"><div><strong>选择平台</strong><p>本次选中的平台就是本次分发目标；已发布或结果待确认的平台不可重复选择。</p></div><div className="distribution-platforms">{platforms.map(([id, label]) => { const finalized = finalizedPlatforms.has(id); return <label key={id} className={finalized ? 'finalized' : draft.platforms.includes(id) ? 'selected' : ''}><input type="checkbox" checked={draft.platforms.includes(id)} disabled={draft.running || finalized} onChange={() => togglePlatform(id)}/><span className="platform-dot"/><strong>{label}</strong>{finalized && <small>已处理</small>}</label>; })}</div></section>
         <section className="distribution-section"><div><strong>执行方式</strong><p>{hasLieju ? '列举网自动填写后停止，滑块和提交发布由你手动完成。要自动发布其他平台，请分开执行。' : hasWechat ? '微信公众号只保存草稿。若要发布其他平台，请分开执行。' : '建议先填充检查；真实发布会点击平台发布按钮。'}</p></div><div className="distribution-modes"><label className={draft.mode === 'fill' ? 'selected' : ''}><input type="radio" name="distribution-mode" value="fill" checked={draft.mode === 'fill'} disabled={draft.running} onChange={() => setDraft({ ...draft, mode: 'fill', confirmPublish: false })}/><span><strong>{hasWechat ? '仅填充／存草稿' : '仅填充'}</strong><small>{hasWechat ? '公众号保存到草稿箱，其他平台只填充' : '写入标题、正文、封面和声明，不点击发布'}</small></span></label><label className={draft.mode === 'publish' ? 'selected' : ''}><input type="radio" name="distribution-mode" value="publish" checked={draft.mode === 'publish'} disabled={draft.running || hasWechat || hasLieju} onChange={() => setDraft({ ...draft, mode: 'publish' })}/><span><strong>真实发布</strong><small>填充完成后点击发布，并核对结果</small></span></label></div></section>
         <section className="distribution-section"><div><strong>文章封面</strong><p>{draft.platforms.some((platform: string) => platform !== 'lieju') ? '除列举网外，所有平台均须选择封面，上传并应用成功后才能完成填充或发布。' : '列举网封面可选。'}</p></div><div className="distribution-cover"><Button type="button" variant="outline" icon={ImagePlus} disabled={draft.running} onClick={() => void chooseCover()}>{draft.coverPath ? '更换封面' : '选择封面'}</Button><span>{draft.coverPath ? String(draft.coverPath).split(/[\\/]/).pop() : '尚未选择'}</span></div>{inputIssues.map(issue => <p key={issue.code} className="distribution-error"><CircleAlert size={15}/>{issue.message}{issue.field === 'tags' && '，请先在文章编辑页填写话题或关键词。'}</p>)}{titleTooLong && <p className="distribution-error"><CircleAlert size={15}/>当前标题超过头条号 30 字限制，请先修改文章标题。</p>}</section>
+        {draft.platforms.includes('douyin') && <section className="distribution-section"><Field label="抖音发布形式" description="仅用于本次分发。" htmlFor="douyin-type"><select id="douyin-type" value={draft.douyin.contentType} disabled={draft.running} onChange={event => setDraft({...draft, douyin: {...draft.douyin, contentType: event.target.value}, confirmPublish: false})}>{Object.entries(douyinContentTypeLabels).map(([type, label]) => <option key={type} value={type}>{label}</option>)}</select></Field>{draft.douyin.contentType === 'image_text' && <p>封面排在第一张，其余图片按稿件中的顺序上传。</p>}
+          <Field label="配乐搜索词" description="留空时使用客户行业关键词。确认选中配乐后才会发布抖音作品。" htmlFor="douyin-music-query">
+            <input id="douyin-music-query" value={draft.douyin.musicQuery ?? ''} maxLength={80} placeholder="曲名、歌手或风格" disabled={draft.running} onChange={event => setDraft({ ...draft, douyin: { ...draft.douyin, musicQuery: event.target.value }, confirmPublish: false })}/>
+          </Field>{photoIssue && <p className="distribution-error">{photoIssue}</p>}</section>}
         {hasLieju && <section className="distribution-section"><div><strong>列举网</strong><p>{liejuReady ? '使用当前客户的列举网发布设置。填写完成后，请手动验证并提交。' : '请先到“平台账号 → 列举网 → 发布设置”完善资料。'}</p>{liejuTitleInvalid && <p className="distribution-error">列举网标题必须为 5～30 字，请先修改文章。</p>}<p>图片作为附件上传，正文按纯文本填写；封面可选。</p></div></section>}{hasWechat && <section className="distribution-section"><div><strong>微信公众号</strong><p>{wechatMessage}</p><Button variant="outline" disabled={busy} onClick={() => setWechatSettingsOpen(true)}>连接设置</Button></div><div className="platform-setting-group"><Field label="公众号标题" description="仅用于这次公众号草稿，不改动原文章。最多 32 个字。" htmlFor="distribution-wechat-title"><input id="distribution-wechat-title" value={draft.wechatTitle} disabled={draft.running} aria-invalid={wechatTitleInvalid} onChange={(event) => setDraft({ ...draft, wechatTitle: event.target.value })}/></Field><Field label="作者（选填）" htmlFor="distribution-wechat-author"><input id="distribution-wechat-author" value={draft.wechatAuthor} maxLength={16} disabled={draft.running} onChange={(event) => setDraft({ ...draft, wechatAuthor: event.target.value })}/></Field><p>封面 PNG/JPEG 小于 10 MB；每张正文图片小于 1 MB。</p>{wechatTitleInvalid && <p style={{ color: '#b42318' }}>请将公众号标题调整为 2～32 个字。</p>}</div></section>}
         {draft.mode === 'publish' && <label className="publish-confirm"><input type="checkbox" checked={draft.confirmPublish} disabled={draft.running} onChange={(event) => setDraft({ ...draft, confirmPublish: event.target.checked })}/><span><strong>我确认执行真实发布</strong><small>发布成功或结果待确认后，系统会阻止同一内容再次发布到该平台。</small></span></label>}
         {draft.running && <div className="distribution-progress"><Spinner/><div><strong>{platformLabels[status.executingPlatform] || '平台'}正在处理</strong><p>请不要切换客户项目或关闭应用。</p></div></div>}
-        {draft.records.length > 0 && <div className="distribution-results">{draft.records.map((record: any) => <div key={record.id}><span>{platformLabels[record.platform] || record.platform}</span><Badge tone={distributionStatusTones[record.status] || 'neutral'}>{distributionStatusLabel(record)}</Badge>{record.payload?.error?.message && <p>{record.payload.error.message}</p>}</div>)}</div>}
+        {draft.records.length > 0 && <div className="distribution-results">{draft.records.map((record: any) => <div key={record.id}><span>{recordPlatformLabel(record)}</span><Badge tone={distributionStatusTones[record.status] || 'neutral'}>{distributionStatusLabel(record)}</Badge>{record.payload?.error?.message && <p>{record.payload.error.message}</p>}</div>)}</div>}
       </div>
       <footer className="distribution-dialog-foot"><p>{draft.mode === 'publish' ? '真实发布不会自动重试结果不明确的任务。' : hasWechat ? '公众号草稿保存后自动读回核对，不会正式发表。' : '填充完成后可在平台页面人工检查。'}</p><div><Button type="button" variant="outline" disabled={draft.running} onClick={onClose}>取消</Button><Button id="distribution-run" type="button" icon={draft.mode === 'publish' ? Rocket : Send} disabled={!canRun} onClick={() => { dialogRef.current?.close(); void run(); }}>{draft.running ? '执行中' : draft.mode === 'publish' ? '确认发布' : hasWechat ? '开始填充／存草稿' : '开始填充'}</Button></div></footer>
     </div>
@@ -704,6 +737,8 @@ function AccountsView({ project, busy, openPlatform, refresh, notify }: any) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [liejuSettingsOpen, setLiejuSettingsOpen] = useState(false);
   const [wechatSettingsOpen, setWechatSettingsOpen] = useState(false);
+  const [douyinSettingsOpen, setDouyinSettingsOpen] = useState(false);
+  const douyinDefault = project.publishingDefaults?.douyin?.contentType as DouyinContentType | undefined;
   useEffect(() => {
     setBaijiaDefaults(project?.publishingDefaults?.baijia || defaultBaijiaSettings);
   }, [project?.id, project?.updatedAt]);
@@ -722,11 +757,59 @@ function AccountsView({ project, busy, openPlatform, refresh, notify }: any) {
     }
   };
   return <div className="platform-accounts-view">
-    <Card><div className="card-head"><div><h3>平台账号</h3><p>请在对应平台页面完成登录；发布任务进行中暂时不能切换。</p></div><Badge tone={busy ? 'warning' : 'success'}>{busy ? '任务进行中' : '可以操作'}</Badge></div><div className="account-grid">{platforms.map(([id,label])=><section key={id}><span className="platform-dot"/><strong>{label}</strong><p>{id === 'lieju' ? (project?.publishingDefaults?.lieju?.cityId ? '自动填充 · 验证和提交由你手动完成' : '待完善发布设置 · 验证和提交需手动完成') : id === 'wechat' ? '官方接口存草稿 · 请先设置连接' : id === 'baijia' ? '已支持设置默认发布选项' : '打开平台后可以查看登录状态'}</p><div className="account-actions"><Button variant="outline" icon={LogIn} disabled={busy} onClick={() => openPlatform(id)}>打开平台</Button>{id === 'lieju' && <Button variant="ghost" icon={Settings2} disabled={busy || !project} aria-label="设置列举网发布默认值" title="列举网发布设置" onClick={() => setLiejuSettingsOpen(true)}/>} {id === 'baijia' && <Button variant="ghost" icon={Settings2} disabled={busy} aria-label="设置百家号发布默认值" title="发布默认值" onClick={() => setSettingsOpen(true)}/>}<>{id === 'wechat' && <Button variant="ghost" icon={Settings2} disabled={busy} aria-label="设置微信公众号连接" title="公众号连接设置" onClick={() => setWechatSettingsOpen(true)}/>}</></div></section>)}</div></Card>
+    <Card>
+      <div className="card-head"><div><h3>平台账号</h3><p>请在对应平台页面完成登录；发布任务进行中暂时不能切换。</p></div><Badge tone={busy ? 'warning' : 'success'}>{busy ? '任务进行中' : '可以操作'}</Badge></div>
+      <div className="account-grid">{platforms.map(([id, label]) => <section key={id}>
+        <span className="platform-dot"/><strong>{label}</strong>
+        <p>{id === 'lieju' ? (project.publishingDefaults?.lieju?.cityId ? '自动填充 · 验证和提交由你手动完成' : '待完善发布设置 · 验证和提交需手动完成') : id === 'wechat' ? '官方接口存草稿 · 请先设置连接' : id === 'baijia' ? '已支持设置默认发布选项' : id === 'douyin' && douyinDefault ? `默认发布${douyinContentTypeLabels[douyinDefault]}` : '打开平台后可以查看登录状态'}</p>
+        <div className="account-actions">
+          <Button variant="outline" icon={LogIn} disabled={busy} onClick={() => openPlatform(id)}>打开平台</Button>
+          {id === 'lieju' && <Button variant="ghost" icon={Settings2} disabled={busy} aria-label="设置列举网发布默认值" title="列举网发布设置" onClick={() => setLiejuSettingsOpen(true)}/>}
+          {id === 'baijia' && <Button variant="ghost" icon={Settings2} disabled={busy} aria-label="设置百家号发布默认值" title="发布默认值" onClick={() => setSettingsOpen(true)}/>}
+          {id === 'wechat' && <Button variant="ghost" icon={Settings2} disabled={busy} aria-label="设置微信公众号连接" title="公众号连接设置" onClick={() => setWechatSettingsOpen(true)}/>}
+          {id === 'douyin' && <Button variant="ghost" icon={Settings2} disabled={busy} aria-label="抖音发布设置" title="抖音发布设置" onClick={() => setDouyinSettingsOpen(true)}/>}
+        </div>
+      </section>)}</div>
+    </Card>
     {wechatSettingsOpen && <WechatSettingsDialog key={project.id} projectId={project.id} projectName={project.name} busy={busy} close={() => setWechatSettingsOpen(false)}/>}
     {liejuSettingsOpen && project && <LiejuSettingsDialog key={project.id} project={project} busy={busy} close={() => setLiejuSettingsOpen(false)} onSaved={async () => { await refresh(); notify('已保存当前客户的列举网发布设置'); }}/>}
     {settingsOpen && <BaijiaDefaultsDialog values={baijiaDefaults} setValues={setBaijiaDefaults} saving={saving} close={() => !saving && setSettingsOpen(false)} save={savePublishingDefaults}/>}
+    {douyinSettingsOpen && <DouyinDefaultsDialog project={project} busy={busy} close={() => setDouyinSettingsOpen(false)} onSaved={refresh} notify={notify}/>}
   </div>;
+}
+
+function DouyinDefaultsDialog({ project, busy, close, onSaved, notify }: {
+  project: Project; busy: boolean; close: () => void; onSaved: () => Promise<void>; notify: (message: string, failed?: boolean) => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [contentType, setContentType] = useState(project.publishingDefaults?.douyin?.contentType ?? defaultDouyinContentType);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+    return () => { if (dialog?.open) dialog.close(); };
+  }, []);
+  const dismiss = () => { if (!saving) close(); };
+  const save = async () => {
+    setSaving(true);
+    try {
+      await window.geoPublisher.updateProject(project.id, { publishingDefaults: { douyin: { contentType } } });
+      await onSaved();
+      notify('已保存抖音默认发布形式');
+      close();
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return <dialog ref={dialogRef} className="platform-settings-dialog" aria-labelledby="douyin-settings-title" onMouseDown={(event) => { if (event.target === event.currentTarget) dismiss(); }} onCancel={(event) => { event.preventDefault(); dismiss(); }}>
+    <section className="platform-settings-dialog-layout">
+      <CardHeader><div><CardTitle><span id="douyin-settings-title">抖音发布设置</span></CardTitle><CardDescription>仅用于当前客户。单次分发时可以临时调整。</CardDescription></div><Button variant="ghost" icon={X} disabled={saving} aria-label="关闭抖音发布设置" onClick={dismiss}/></CardHeader>
+      <CardContent><Field label="默认发布形式" htmlFor="douyin-default-content-type"><select id="douyin-default-content-type" value={contentType} disabled={busy || saving} onChange={(event) => setContentType(event.target.value as DouyinContentType)}>{Object.entries(douyinContentTypeLabels).map(([type, label]) => <option key={type} value={type}>{label}</option>)}</select></Field></CardContent>
+      <CardFooter><Button variant="outline" disabled={saving} onClick={dismiss}>取消</Button><Button icon={CheckCircle2} disabled={busy || saving} onClick={() => void save()}>{saving ? '正在保存' : '保存默认值'}</Button></CardFooter>
+    </section>
+  </dialog>;
 }
 
 function BaijiaDefaultsDialog({ values, setValues, saving, close, save }: any) {

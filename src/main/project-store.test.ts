@@ -16,11 +16,23 @@ describe('project store', () => {
 
   it('stores platform defaults per customer project', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'geo-project-store-'));
-    const store = new ProjectStore(join(directory, 'projects.json'));
+    const path = join(directory, 'projects.json');
+    const store = new ProjectStore(path);
     await store.load();
-    const project = await store.create({ name: '百家号客户' });
-    const updated = await store.update(project.id, { publishingDefaults: { baijia: { smartCreation: ['autoPodcast'], declarations: [], sourceDate: '', sourceLocation: '' } } });
-    expect(updated.publishingDefaults.baijia).toMatchObject({ smartCreation: ['autoPodcast'], declarations: [] });
+    const first = await store.create({ name: '客户 A' });
+    const second = await store.create({ name: '客户 B', publishingDefaults: { douyin: { contentType: 'article' } } });
+    const legacy = await store.create({ name: '未配置抖音的客户' });
+    await Promise.all([
+      store.update(first.id, { publishingDefaults: { baijia: { smartCreation: ['autoPodcast'], declarations: [], sourceDate: '', sourceLocation: '' } } }),
+      store.update(first.id, { publishingDefaults: { douyin: { contentType: 'image_text' } } }),
+    ]);
+    const reloaded = new ProjectStore(path);
+    await reloaded.load();
+    expect(reloaded.get(first.id)?.publishingDefaults).toMatchObject({
+      baijia: { smartCreation: ['autoPodcast'], declarations: [] }, douyin: { contentType: 'image_text' },
+    });
+    expect(reloaded.get(second.id)?.publishingDefaults.douyin).toEqual({ contentType: 'article' });
+    expect(reloaded.get(legacy.id)?.publishingDefaults.douyin).toBeUndefined();
   });
 
   it('accepts a complete long-form company profile', async () => {

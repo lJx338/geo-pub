@@ -34,7 +34,7 @@ var buildMode = "production"
 
 var platforms = map[string]bool{
 	"baijia": true, "toutiao": true, "zhihu": true,
-	"penguin": true, "sohu": true, "netease": true, "wechat": true, "lieju": true,
+	"penguin": true, "sohu": true, "netease": true, "wechat": true, "lieju": true, "douyin": true,
 }
 
 type controlRequest struct {
@@ -81,7 +81,14 @@ type fillInput struct {
 	PlatformOptions platformOptions `json:"platformOptions,omitempty"`
 }
 
+type douyinOptions struct {
+	ContentType string `json:"contentType"`
+	MusicQuery  string `json:"musicQuery,omitempty"`
+	AIGenerated *bool  `json:"aiGenerated,omitempty"`
+}
+
 type platformOptions struct {
+	Douyin *douyinOptions `json:"douyin,omitempty"`
 	Lieju  *liejuOptions  `json:"lieju,omitempty"`
 	Baijia *baijiaOptions `json:"baijia,omitempty"`
 	Wechat *wechatOptions `json:"wechat,omitempty"`
@@ -243,7 +250,7 @@ func run(args []string) (string, json.RawMessage, error) {
 		return call(command, controlRequest{Action: "app.show"}, defaultTimeout)
 	case "open", "login", "inspect":
 		if len(args) != 1 || !platforms[args[0]] {
-			return command, nil, usageError("平台必须是 baijia、toutiao、zhihu、penguin、sohu、netease、wechat 或 lieju")
+			return command, nil, usageError("平台必须是 baijia、toutiao、zhihu、penguin、sohu、netease、wechat、lieju 或 douyin")
 		}
 		action := "platform.open"
 		if command == "inspect" {
@@ -713,10 +720,32 @@ func validateFill(input fillInput) error {
 		return usageError("projectId 必须来自 geo-publisher project current")
 	}
 	if !platforms[input.Platform] {
-		return usageError("fill 支持 platform=baijia、toutiao、zhihu、penguin、sohu、netease、wechat 或 lieju")
+		return usageError("fill 支持 platform=baijia、toutiao、zhihu、penguin、sohu、netease、wechat、lieju 或 douyin")
 	}
 	if input.Platform == "lieju" && (len([]rune(input.Document.Title)) < 5 || len([]rune(input.Document.Title)) > 30) {
 		return usageError("列举网标题必须为 5～30 字")
+	}
+	if input.Platform == "douyin" {
+		options := input.PlatformOptions.Douyin
+		if options == nil || (options.ContentType != "image_text" && options.ContentType != "article") {
+			return usageError("抖音须指定 platformOptions.douyin.contentType 为 image_text 或 article")
+		}
+		if len([]rune(options.MusicQuery)) > 80 {
+			return usageError("musicQuery 最多 80 字")
+		}
+		if options.ContentType == "article" && len([]rune(strings.TrimSpace(input.Document.Title))) > 30 {
+			return usageError("抖音文章标题最多 30 字")
+		}
+		if options.ContentType == "image_text" {
+			if len([]rune(strings.TrimSpace(input.Document.Title))) > 20 {
+				return usageError("抖音图文标题最多 20 字")
+			}
+			if err := validateDouyinPhotos(input.Document); err != nil {
+				return err
+			}
+		}
+	} else if input.PlatformOptions.Douyin != nil {
+		return usageError("platformOptions.douyin 只能用于抖音")
 	}
 	if options := input.PlatformOptions.Lieju; options != nil {
 		if input.Platform != "lieju" {
@@ -822,6 +851,53 @@ func validateFill(input fillInput) error {
 		if !hasTopic {
 			return &cliError{code: "ZHIHU_TOPICS_REQUIRED", message: "知乎必须提供至少一个有效话题，并确认在文章话题栏选中", suggestion: "填写 document.tags，正文中的 #话题不能代替原生话题选择"}
 		}
+	}
+	return nil
+}
+
+func validateDouyinPhotos(document articleDocument) error {
+	parts := []string{}
+	images := 0
+	for _, block := range document.Blocks {
+		switch block.Type {
+		case "image":
+			images++
+			if block.MaterialID == "" {
+				return usageError("图文配图须来自当前客户素材库")
+			}
+		case "heading", "paragraph", "quote":
+			parts = append(parts, strings.TrimSpace(block.Text))
+		case "list":
+			items := []string{}
+			for index, item := range block.Items {
+				prefix := "- "
+				if block.Ordered {
+					prefix = fmt.Sprintf("%d. ", index+1)
+				}
+				items = append(items, prefix+strings.TrimSpace(item))
+			}
+			parts = append(parts, strings.Join(items, "\n"))
+		}
+	}
+	tags := []string{}
+	seen := map[string]bool{}
+	for _, tag := range document.Tags {
+		tag = strings.TrimFunc(tag, func(r rune) bool { return unicode.IsSpace(r) || r == '#' || r == '＃' })
+		key := strings.ToLower(tag)
+		if tag != "" && !seen[key] {
+			tags = append(tags, "#"+tag)
+			seen[key] = true
+		}
+		if len(tags) == 5 {
+			break
+		}
+	}
+	if len(tags) > 0 {
+		parts = append(parts, strings.Join(tags, " "))
+	}
+	n := len([]rune(strings.TrimSpace(strings.Join(parts, "\n\n"))))
+	if n == 0 || n > 1000 || images > 35 {
+		return usageError("抖音图文描述须为 1–1000 字（含话题），含封面最多 35 张图")
 	}
 	return nil
 }
@@ -1081,19 +1157,21 @@ func instructions() json.RawMessage {
 			"Never republish automatically when status=result_uncertain; reconcile first",
 			"Before generating an article, list topics with auto-selectable=true and reserve exactly one topic with a unique task id",
 			"Generate each requested platform article independently from the same reserved topic and evidence, with the same topicId, coreQuestion and directAnswer; use geo-article-writer platform-rules.md",
-			"All platforms means eight including wechat and lieju; honor an explicit subset or schedule, otherwise default writing to all eight; writing alone does not authorize filling or publishing",
+			"All platforms includes douyin; preserve explicitly selected platforms and existing schedules. For douyin use one contentType per task, image_text or article; writing alone does not authorize filling or publishing",
+			"For new Douyin writing without an explicit format, use project.publishingDefaults.douyin.contentType from project current, or article when unset. Pass the saved format in CLI fill and publish requests",
 			"Save one article per platform; only after every requested article is saved call topic use once, then report each platform and article id; on failure release the topic and reuse already-saved packages instead of creating duplicates",
 			"For a long-running subject create a topic variant instead of reusing the same title or body",
 			"Before using image materials, run material pending; analyze each returned local image once through material get and material analyze, then reuse the saved index",
 			"Search material summaries and facts through content list filters; do not scan the whole local content database",
 			"WeChat API credentials are configured in the desktop current project's platform account settings; browser login does not configure or prove API access; never request AppSecret in chat or article JSON",
 		},
-		"platformOrder":             []string{"baijia", "toutiao", "zhihu", "penguin", "sohu", "netease", "wechat", "lieju"},
+		"douyinContentTypes":        []string{"image_text", "article"},
+		"platformOrder":             []string{"baijia", "toutiao", "zhihu", "penguin", "sohu", "netease", "wechat", "lieju", "douyin"},
 		"draftOnlyPlatforms":        []string{"wechat"},
 		"manualSubmitOnlyPlatforms": []string{"lieju"},
 		"platformNames": map[string]string{
 			"百家号": "baijia", "头条号": "toutiao", "知乎": "zhihu",
-			"企鹅号": "penguin", "搜狐号": "sohu", "网易号": "netease", "微信公众号": "wechat", "列举网": "lieju",
+			"企鹅号": "penguin", "搜狐号": "sohu", "网易号": "netease", "微信公众号": "wechat", "列举网": "lieju", "抖音": "douyin",
 		},
 	})
 }
@@ -1107,7 +1185,7 @@ func commandSchema() json.RawMessage {
 		"topic":    map[string]any{"input": "topic id plus task/article id or a variant JSON", "sideEffect": "reserves, releases, records use of, or creates a topic variant"},
 		"validate": map[string]any{"input": "article", "sideEffect": false},
 		"fill":     map[string]any{"input": "article", "sideEffect": "fills the browser editor; wechat uploads images, creates a draft and reads it back via official API; lieju fills until captcha and hands off to the user; does not publish"},
-		"publish":  map[string]any{"input": "article with confirmPublish=true; wechat and lieju are not supported", "sideEffect": "real external publication", "platforms": []string{"baijia", "toutiao", "zhihu", "penguin", "sohu", "netease"}},
+		"publish":  map[string]any{"input": "article with confirmPublish=true; wechat and lieju are not supported", "sideEffect": "real external publication", "platforms": []string{"baijia", "toutiao", "zhihu", "penguin", "sohu", "netease", "douyin"}},
 	}
 	if isDevelopmentBuild() {
 		commands["projects"] = map[string]any{"input": nil, "sideEffect": false}
@@ -1119,7 +1197,7 @@ func commandSchema() json.RawMessage {
 		"commands": commands,
 		"article": map[string]any{
 			"projectId": "required UUID from geo-publisher project current; must match the project currently selected in Lingxi Workspace",
-			"platform":  []string{"baijia", "toutiao", "zhihu", "penguin", "sohu", "netease", "wechat", "lieju"},
+			"platform":  []string{"baijia", "toutiao", "zhihu", "penguin", "sohu", "netease", "wechat", "lieju", "douyin"},
 			"document": map[string]any{
 				"title": "string; Toutiao 2-30, Baijia 2-64, Sohu 5-72, NetEase 5-64, WeChat 2-32, Lieju 5-30",
 				"blocks": []map[string]any{
@@ -1136,8 +1214,9 @@ func commandSchema() json.RawMessage {
 			"coverPath":      "absolute local path to an existing image; required for all platforms except lieju; WeChat requires PNG/JPEG under 10 MB",
 			"confirmPublish": "must be true for publish",
 			"platformOptions": map[string]any{
-				"lieju": map[string]any{"defaults": "uses current project publishingDefaults.lieju", "price": "positive integer string, defaults to 1", "manualSubmitOnly": true},
-				"usage": "omit to use current project defaults; only send when the user explicitly requests a one-shot override",
+				"douyin": map[string]any{"contentType": "required: image_text or article", "musicQuery": "Search keywords default to the project industry. Publishing either Douyin format requires verified music.", "aiGenerated": "defaults to true"},
+				"lieju":  map[string]any{"defaults": "uses current project publishingDefaults.lieju", "price": "positive integer string, defaults to 1", "manualSubmitOnly": true},
+				"usage":  "omit to use current project defaults; only send when the user explicitly requests a one-shot override",
 				"baijia": map[string]any{
 					"smartCreation": "optional array: autoPodcast, convertToDynamic; empty selects none",
 					"declarations":  "optional array: aiGenerated, source; empty selects none",
@@ -1156,7 +1235,7 @@ func commandSchema() json.RawMessage {
 func platformOverview() json.RawMessage {
 	names := map[string]string{
 		"baijia": "百家号", "toutiao": "头条号", "zhihu": "知乎",
-		"penguin": "企鹅号", "sohu": "搜狐号", "netease": "网易号", "wechat": "微信公众号", "lieju": "列举网",
+		"penguin": "企鹅号", "sohu": "搜狐号", "netease": "网易号", "wechat": "微信公众号", "lieju": "列举网", "douyin": "抖音创作者中心",
 	}
 	result := map[string]any{"supported": names, "desktopConnected": false}
 	if response, err := send(controlRequest{Action: "status"}, 2*time.Second); err == nil {

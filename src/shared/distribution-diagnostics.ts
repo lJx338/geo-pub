@@ -41,6 +41,7 @@ const platformLabels: Record<string, string> = {
   penguin: '企鹅号',
   sohu: '搜狐号',
   netease: '网易号',
+  douyin: '抖音创作者中心',
   wechat: '微信公众号',
 };
 
@@ -51,6 +52,14 @@ function platformLabel(platform: string): string {
 }
 
 function failedDiagnosis(record: DistributionDiagnosisRecord, code: string, message: string): Omit<DistributionDiagnosis, 'evidence'> {
+  if (code === 'DOUYIN_MUSIC_REQUIRED') {
+    return {
+      tone: 'warning', title: '抖音作品缺少已确认的配乐',
+      summary: message || '编辑器没有确认配乐已选中。',
+      nextAction: '在分发设置中填写具体曲名、歌手或风格关键词，再检查抖音编辑器的配乐。',
+      retry: '确认配乐能选中后可以重新执行抖音发布。', code, stage: 'music_required',
+    };
+  }
   if (code === 'BAIJIA_SETTING_NOT_APPLIED') {
     return {
       tone: 'danger', title: '百家号发布设置没有生效',

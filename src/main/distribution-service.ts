@@ -2,9 +2,10 @@ import { assertDistributionInput } from '../shared/distribution-requirements.js'
 import { createHash } from 'node:crypto';
 import { articleDocumentSchema, type ArticleDocument } from '../shared/article-document.js';
 import { desktopDistributionRequestSchema, type DesktopDistributionRequest, type Platform } from '../shared/protocol.js';
-import { ContentStore, type ContentItem } from './content-store.js';
-import { resolveBaijiaSettings, resolveLiejuSettings, type PlatformOptions, type PublishingDefaults } from '../shared/platform-settings.js';
+import { ContentStore, type ContentInput, type ContentItem } from './content-store.js';
+import { platformOptionsSchema, resolveBaijiaSettings, resolveDouyinDistributionOptions, resolveLiejuSettings, type PlatformOptions, type PublishingDefaults } from '../shared/platform-settings.js';
 import { writeDistributionDiagnostic } from './diagnostic-bundle.js';
+import { douyinWorkLabels, type DouyinWorkLookup, type DouyinWorkReceipt } from './douyin-management.js';
 
 type DistributionExecutor = {
   ensureProject(projectId?: string): string;
@@ -34,6 +35,12 @@ function isRetryableFillError(error: unknown): boolean {
 function errorCode(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   return message.match(/^([A-Z][A-Z0-9_]+):/)?.[1] || 'DISTRIBUTION_FAILED';
+}
+
+function douyinErrorStatus(platform: Platform, mode: string, error: unknown): DistributionStatus {
+  if (platform !== 'douyin') return 'failed';
+  if (mode === 'publish' && errorCode(error) === 'PLATFORM_OPERATION_TIMEOUT') return 'result_uncertain';
+  return /LOGIN_REQUIRED|VERIFICATION_REQUIRED|PERMISSION_REQUIRED|ENTRY_UNAVAILABLE|ATTENTION_REQUIRED/.test(String(error)) ? 'action_required' : 'failed';
 }
 
 function errorDetails(error: unknown): Record<string, unknown> | undefined {
@@ -69,9 +76,9 @@ function resultEvidence(result: unknown): Record<string, unknown> {
   if (!result || typeof result !== 'object') return {};
   const value = result as Record<string, unknown>;
   const fill = value.fill && typeof value.fill === 'object' ? value.fill as Record<string, unknown> : value;
-  const fillEvidence = Object.fromEntries(['topicsRequested', 'topicsApplied', 'topicsUnmatched', 'topicsVerified', 'topicWarnings', 'topicFailures', 'topicSelections', 'coverUploaded', 'coverStatus']
+  const fillEvidence = Object.fromEntries(['contentType', 'music', 'location', 'imageCount', 'topicsRequested', 'topicsApplied', 'topicsUnmatched', 'topicsVerified', 'topicWarnings', 'topicFailures', 'topicSelections', 'coverUploaded', 'coverStatus']
     .filter(key => fill[key] !== undefined).map(key => [key, fill[key]]));
-  return { ...fillEvidence, ...Object.fromEntries(['stage', 'message', 'errorCode', 'url', 'pageText', 'screenshotStatus', 'screenshotPath', 'settingsScreenshotPath', 'coverScreenshotPath', 'primaryClicked', 'confirmationClicked', 'operationKey', 'mediaId', 'saved', 'verified', 'reused', 'adDialogObserved', 'adConfirmationClicked', 'adDialogClosed', 'previewObserved', 'toutiaoChecks', 'toutiaoContent']
+  return { ...fillEvidence, ...Object.fromEntries(['stage', 'message', 'errorCode', 'url', 'pageText', 'screenshotStatus', 'screenshotPath', 'settingsScreenshotPath', 'coverScreenshotPath', 'primaryClicked', 'confirmationClicked', 'operationKey', 'mediaId', 'saved', 'verified', 'reused', 'adDialogObserved', 'adConfirmationClicked', 'adDialogClosed', 'previewObserved', 'toutiaoChecks', 'toutiaoContent', 'douyinWork']
     .filter((key) => value[key] !== undefined)
     .map((key) => [key, value[key]])) };
 }
@@ -88,6 +95,24 @@ export class DistributionService {
     private readonly publishingDefaults: (projectId: string) => PublishingDefaults | null = () => null,
     private readonly version = 'unknown',
   ) {}
+
+  private readonly pendingDouyinClaims = new Set<string>();
+
+  private async startRecord(projectId: string, item: ContentInput): Promise<ContentItem> {
+    const payload = item.payload!;
+    if (item.platform !== 'douyin' || payload.mode !== 'publish') return this.content.save(projectId, item);
+    const key = [projectId, payload.contentType, payload.contentHash].join('/');
+    const duplicate = () => new Error('DISTRIBUTION_ALREADY_FINALIZED: 这份抖音作品正在提交、已成功或结果待确认，请先核对作品管理');
+    if (this.pendingDouyinClaims.has(key)) throw duplicate();
+    this.pendingDouyinClaims.add(key);
+    try {
+      const history = await this.content.list(projectId, 'distribution', { platform: 'douyin' });
+      if (history.some(record => record.platform === 'douyin' && record.payload.mode === 'publish'
+        && record.payload.contentHash === payload.contentHash && record.payload.contentType === payload.contentType
+        && ['running','success','result_uncertain'].includes(record.status))) throw duplicate();
+      return await this.content.save(projectId, item);
+    } finally { this.pendingDouyinClaims.delete(key); }
+  }
 
   private async attachDiagnostic(record: ContentItem): Promise<ContentItem> {
     if (record.status === 'success' || record.status === 'filled' || record.status === 'running' || record.status === 'pending_manual') return record;
@@ -117,12 +142,18 @@ export class DistributionService {
     if (input.platforms.includes('toutiao') && [...document.title].length > 30) throw new Error('TOUTIAO_TITLE_TOO_LONG: 头条号标题不能超过 30 个字符');
     if (input.platforms.includes('wechat') && [...(input.platformOptions.wechat?.title ?? document.title)].length > 32) throw new Error('WECHAT_TITLE_TOO_LONG: 公众号标题最多 32 个字，请填写公众号专用标题');
     const contentHash = documentHash(document);
+    const stored = article.payload.platformOptions as PlatformOptions | undefined;
+    const douyin = input.platforms.includes('douyin')
+      ? resolveDouyinDistributionOptions(this.publishingDefaults(input.projectId)?.douyin, stored?.douyin, input.platformOptions.douyin)
+      : undefined;
+    const options = this.optionsFor(input.projectId, { ...input.platformOptions, douyin });
+    if (input.platforms.includes('douyin') && !options.douyin) throw new Error('DOUYIN_TYPE_REQUIRED: 请选择抖音图文或文章');
     const history = await this.content.list(input.projectId, 'distribution');
     const finalizedPlatforms = new Set<Platform>();
     if (input.mode === 'publish') {
       for (const record of history) {
         if (input.platforms.includes(record.platform as Platform)
-        && record.payload.articleId === article.id
+        && (record.platform === 'douyin' ? record.payload.contentType === options.douyin?.contentType : record.payload.articleId === article.id)
         && record.payload.contentHash === contentHash
         && record.payload.mode === 'publish'
         && (record.status === 'success' || record.status === 'result_uncertain')) {
@@ -136,17 +167,18 @@ export class DistributionService {
     }
 
     const targetPlatforms = input.platforms.filter((platform) => !finalizedPlatforms.has(platform));
-    const options = this.optionsFor(input.projectId, input.platformOptions);
     assertDistributionInput(targetPlatforms, document.tags, input.coverPath);
-    const executionDocument = await this.content.resolveArticleImages(input.projectId, document);
+    const resolved = targetPlatforms.some(p => p !== 'douyin' || options.douyin?.contentType !== 'image_text')
+      ? await this.content.resolveArticleImages(input.projectId, document) : document;
 
     const taskId = crypto.randomUUID();
     const records: ContentItem[] = [];
     for (const platform of targetPlatforms) {
+      const executionDocument = platform === 'douyin' && options.douyin?.contentType === 'image_text' ? document : resolved;
       const startedAt = new Date().toISOString();
-      let record = await this.content.save(input.projectId, {
+      let record = await this.startRecord(input.projectId, {
         kind: 'distribution', title: platform === 'wechat' ? options.wechat?.title ?? document.title : article.title, status: 'running', platform,
-        payload: { taskId, articleId: article.id, contentHash, mode: input.mode, source: 'desktop', targetPlatforms, startedAt },
+        payload: { ...(platform === 'douyin' ? { contentType: options.douyin!.contentType } : {}), taskId, articleId: article.id, contentHash, mode: input.mode, source: 'desktop', targetPlatforms, startedAt },
       });
       this.onRecordSaved(record, 'desktop');
       try {
@@ -158,7 +190,7 @@ export class DistributionService {
           try {
             result = await this.executor.fillDraft(platform, executionDocument, input.coverPath, options);
           } catch (error) {
-            if (platform === 'wechat' || platform === 'lieju' || !isRetryableFillError(error)) throw error;
+            if (platform === 'wechat' || platform === 'lieju' || platform === 'douyin' || !isRetryableFillError(error)) throw error;
             await delay(1_000);
             result = await this.executor.fillDraft(platform, executionDocument, input.coverPath, options);
           }
@@ -172,7 +204,7 @@ export class DistributionService {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         record = await this.content.save(input.projectId, {
-          id: record.id, kind: 'distribution', status: 'failed', platform,
+          id: record.id, kind: 'distribution', status: douyinErrorStatus(platform,input.mode,error), platform,
           payload: { ...record.payload, completedAt: new Date().toISOString(), error: { code: errorCode(error), message, ...(errorDetails(error) ? { details: errorDetails(error) } : {}) } },
         });
         record = await this.attachDiagnostic(record);
@@ -215,10 +247,15 @@ export class DistributionService {
     const document = articleDocumentSchema.parse(rawInput.document);
     this.executor.ensureProject(rawInput.projectId);
     assertDistributionInput([rawInput.platform], document.tags, rawInput.coverPath);
-    const executionDocument = await this.content.resolveArticleImages(rawInput.projectId, document);
+    const options = this.optionsFor(rawInput.projectId, rawInput.platformOptions);
+    if (rawInput.platform === 'douyin' && !options.douyin) throw new Error('DOUYIN_TYPE_REQUIRED: 请选择抖音图文或文章');
+    const executionDocument = rawInput.platform === 'douyin' && options.douyin?.contentType === 'image_text'
+      ? document : await this.content.resolveArticleImages(rawInput.projectId, document);
     const contentHash = documentHash(document);
     const articles = await this.content.list(rawInput.projectId, 'article');
     const hashMatches = articles.filter((item) => {
+      if (rawInput.platform === 'douyin' && (item.platform !== 'douyin' ||
+        (item.payload.platformOptions as PlatformOptions | undefined)?.douyin?.contentType !== options.douyin?.contentType)) return false;
       try {
         return documentHash(articleDocumentSchema.parse(item.payload.document)) === contentHash;
       } catch {
@@ -226,10 +263,10 @@ export class DistributionService {
       }
     });
     const titleMatches = articles.filter((item) => item.title === document.title);
-    const article = hashMatches.length === 1 ? hashMatches[0] : titleMatches.length === 1 ? titleMatches[0] : undefined;
+    const article = hashMatches.length === 1 ? hashMatches[0] : rawInput.platform !== 'douyin' && titleMatches.length === 1 ? titleMatches[0] : undefined;
     const taskId = crypto.randomUUID();
     const startedAt = new Date().toISOString();
-    let record = await this.content.save(rawInput.projectId, {
+    let record = await this.startRecord(rawInput.projectId, {
       kind: 'distribution',
       title: rawInput.platform === 'wechat' ? rawInput.platformOptions?.wechat?.title ?? document.title : document.title,
       status: 'running',
@@ -238,6 +275,7 @@ export class DistributionService {
         taskId,
         ...(article ? { articleId: article.id } : {}),
         contentHash,
+        ...(rawInput.platform === 'douyin' ? { contentType: options.douyin!.contentType } : {}),
         mode: rawInput.mode,
         source: 'cli',
         targetPlatforms: [rawInput.platform],
@@ -251,8 +289,8 @@ export class DistributionService {
       // Local content reads above can yield; revalidate before selecting an account.
       this.executor.ensureProject(rawInput.projectId);
       const result = rawInput.mode === 'publish'
-        ? await this.executor.publishDraft(rawInput.platform, executionDocument, rawInput.coverPath, this.optionsFor(rawInput.projectId, rawInput.platformOptions))
-        : await this.executor.fillDraft(rawInput.platform, executionDocument, rawInput.coverPath, this.optionsFor(rawInput.projectId, rawInput.platformOptions));
+        ? await this.executor.publishDraft(rawInput.platform, executionDocument, rawInput.coverPath, options)
+        : await this.executor.fillDraft(rawInput.platform, executionDocument, rawInput.coverPath, options);
       const status = resultStatus(rawInput.mode, result, rawInput.platform);
       record = await this.content.save(rawInput.projectId, {
         id: record.id,
@@ -268,11 +306,13 @@ export class DistributionService {
       }
       return result;
     } catch (error) {
+      // A later bookkeeping failure cannot reverse a platform receipt.
+      if (rawInput.platform === 'douyin' && record.status !== 'running') throw error;
       const message = error instanceof Error ? error.message : String(error);
       record = await this.content.save(rawInput.projectId, {
         id: record.id,
         kind: 'distribution',
-        status: 'failed',
+        status: douyinErrorStatus(rawInput.platform,rawInput.mode,error),
         platform: rawInput.platform,
         payload: { ...record.payload, completedAt: new Date().toISOString(), error: { code: errorCode(error), message, ...(errorDetails(error) ? { details: errorDetails(error) } : {}) } },
       });
@@ -282,9 +322,56 @@ export class DistributionService {
     }
   }
 
+  async recheckDouyin(projectId: string, recordId: string, lookup: (input: DouyinWorkLookup) => Promise<DouyinWorkReceipt | undefined>) {
+    this.executor.ensureProject(projectId);
+    const records = await this.content.list(projectId, 'distribution');
+    const record = records.find(item => item.id === recordId && item.platform === 'douyin' && item.payload.mode === 'publish');
+    const contentType = record?.payload.contentType;
+    if (!record || (contentType !== 'article' && contentType !== 'image_text')) throw new Error('这条记录缺少可核对的抖音作品信息');
+    const evidence = record.payload.evidence as Record<string, unknown> | undefined;
+    const previousWork = evidence?.douyinWork as DouyinWorkReceipt | undefined;
+    if (record.status === 'success' && (!previousWork || previousWork.state === 'published')) return { record, matched: true };
+    if (!['action_required', 'result_uncertain', 'success'].includes(record.status)) throw new Error('这条分发记录无法重新核对');
+    const from = Date.parse(String(record.payload.startedAt ?? record.createdAt));
+    const completed = Date.parse(String(record.payload.completedAt ?? record.updatedAt));
+    const latest = completed + (evidence?.primaryClicked === false ? 10 : 2) * 60_000;
+    const nextAttempt = Math.min(...records.filter(item => item.id !== record.id && item.platform === 'douyin' && item.title === record.title
+      && item.payload.mode === 'publish' && item.payload.contentType === contentType)
+      .map(item => Date.parse(String(item.payload.startedAt ?? item.createdAt))).filter(time => time > from));
+    const to = Math.min(latest, Math.floor(nextAttempt / 60_000) * 60_000);
+    if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return { record, matched: false };
+    const work = await lookup({ title: record.title, contentType, from, to });
+    if (!work) return { record, matched: false };
+    if (work.state === previousWork?.state || (work.state === 'submitted' && record.status === 'success')) return { record, matched: true };
+    this.executor.ensureProject(projectId);
+    const saved = await this.content.save(projectId, {
+      id: record.id, kind: 'distribution', status: 'success', platform: 'douyin',
+      payload: { ...record.payload, evidence: {
+        stage: 'management_verified', message: douyinWorkLabels[work.state], douyinWork: work,
+        contentType, music: evidence?.music, location: evidence?.location,
+      }, initialOutcome: record.payload.initialOutcome ?? { status: record.status, evidence, error: record.payload.error, diagnosticPath: record.payload.diagnosticPath },
+        recheckedAt: new Date().toISOString(), error: undefined, diagnosticPath: undefined },
+    });
+    this.onRecordSaved(saved, 'desktop');
+    const taskId = String(record.payload.taskId ?? record.id);
+    const targets = Array.isArray(record.payload.targetPlatforms) ? record.payload.targetPlatforms : [];
+    const completedPlatforms = new Set<Platform>(['douyin']);
+    for (const item of records) {
+      if (item.payload.taskId === taskId && item.payload.mode === 'publish' && item.status === 'success') completedPlatforms.add(item.platform as Platform);
+    }
+    if (record.status !== 'success' && record.payload.articleId && targets.every(platform => completedPlatforms.has(platform))) {
+      const article = (await this.content.list(projectId, 'article')).find(item => item.id === record.payload.articleId);
+      const document = articleDocumentSchema.safeParse(article?.payload.document);
+      if (article && document.success && documentHash(document.data) === record.payload.contentHash) {
+        await this.markArticlePublished(projectId, article, taskId, [...completedPlatforms], 'desktop');
+      }
+    }
+    return { record: saved, matched: true };
+  }
+
   private optionsFor(projectId: string, override?: PlatformOptions): PlatformOptions {
     const defaults = this.publishingDefaults(projectId);
-    return { baijia: resolveBaijiaSettings(defaults, override?.baijia), ...(defaults?.lieju || override?.lieju ? { lieju: resolveLiejuSettings(defaults, override?.lieju) } : {}), ...(override?.wechat ? { wechat: override.wechat } : {}) };
+    return { ...(override?.douyin ? { douyin: platformOptionsSchema.parse({ douyin: override.douyin }).douyin } : {}), baijia: resolveBaijiaSettings(defaults, override?.baijia), ...(defaults?.lieju || override?.lieju ? { lieju: resolveLiejuSettings(defaults, override?.lieju) } : {}), ...(override?.wechat ? { wechat: override.wechat } : {}) };
   }
 
   private async markArticlePublished(projectId: string, article: ContentItem, taskId: string, platforms: Platform[], source: 'desktop' | 'cli'): Promise<void> {

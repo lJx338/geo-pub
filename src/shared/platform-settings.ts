@@ -58,13 +58,23 @@ export function resolveLiejuSettings(defaults: PublishingDefaults | null | undef
   return liejuSettingsSchema.parse({ ...defaultLiejuSettings, ...defaults?.lieju, ...override });
 }
 
+const douyinContentTypeSchema = z.enum(['image_text', 'article']);
+export type DouyinContentType = z.infer<typeof douyinContentTypeSchema>;
+export const defaultDouyinContentType: DouyinContentType = 'article';
+
 export const publishingDefaultsSchema = z.object({
-  baijia: baijiaSettingsSchema,
+  baijia: baijiaSettingsSchema.default(defaultBaijiaSettings),
   lieju: liejuSettingsSchema.optional(),
+  douyin: z.object({ contentType: douyinContentTypeSchema }).optional(),
 }).default({ baijia: defaultBaijiaSettings });
 export type PublishingDefaults = z.infer<typeof publishingDefaultsSchema>;
 
 export const platformOptionsSchema = z.object({
+  douyin: z.object({
+    contentType: douyinContentTypeSchema,
+    musicQuery: z.string().trim().max(80).optional(),
+    aiGenerated: z.boolean().default(true),
+  }).strict().optional(),
   lieju: liejuSettingsSchema.partial().optional(),
   baijia: z.object(baijiaFields).partial().optional(),
   wechat: z.object({
@@ -74,6 +84,17 @@ export const platformOptionsSchema = z.object({
   }).strict().optional(),
 }).default({});
 export type PlatformOptions = z.infer<typeof platformOptionsSchema>;
+
+export function resolveDouyinDistributionOptions(
+  defaults: PublishingDefaults['douyin'],
+  stored: PlatformOptions['douyin'],
+  override?: PlatformOptions['douyin'],
+): PlatformOptions['douyin'] {
+  if (override) return override;
+  const contentType = defaults?.contentType ?? stored?.contentType;
+  if (!contentType) return undefined;
+  return { aiGenerated: true, ...stored, contentType };
+}
 
 export function resolveBaijiaSettings(
   defaults: PublishingDefaults | null | undefined,

@@ -50,6 +50,7 @@ contextBridge.exposeInMainWorld('geoPublisher', {
   wechatTestConnection: (projectId: string): Promise<WechatConnectionStatus> => ipcRenderer.invoke('geo:wechat-test-connection', projectId),
   wechatClearCredentials: (projectId: string): Promise<WechatConnectionSettings> => ipcRenderer.invoke('geo:wechat-clear-credentials', projectId),
   wechatRecheckDraft: (projectId: string, recordId: string): Promise<{ record: ContentItem }> => ipcRenderer.invoke('geo:wechat-recheck-draft', projectId, recordId),
+  douyinRecheck: (projectId: string, recordId: string): Promise<{ record: ContentItem; matched: boolean }> => ipcRenderer.invoke('geo:douyin-recheck', projectId, recordId),
   projects: (): Promise<{ projects: Project[]; currentProject: Project | null }> => ipcRenderer.invoke('geo:projects-list'),
   workspaceSnapshot: (): Promise<{ revision: number; projects: Project[]; currentProject: Project | null; items: ContentItem[]; contentCounts: Record<string, number>; contentRepair: ContentRepairNotice | null }> => ipcRenderer.invoke('geo:workspace-snapshot'),
   dataRevision: (): Promise<number> => ipcRenderer.invoke('geo:data-revision'),

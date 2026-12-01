@@ -20,6 +20,7 @@
     "test:zhihu-publish": "node tests/zhihu-clear-smoke.mjs && node tests/zhihu-topics-smoke.mjs && node tests/zhihu-publish-smoke.mjs",
     "test:toutiao-editor": "node tests/toutiao-editor-smoke.mjs",
     "test:toutiao-publish": "node tests/toutiao-publish-smoke.mjs",
+    "test:douyin": "node tests/douyin-smoke.mjs",
     "test:article-cover": "node tests/article-cover-smoke.mjs",
     "test:popups": "npm run build && node tests/platform-popups-smoke.mjs",
     "test:platform-loading": "npm run build && node tests/platform-loading-smoke.mjs",

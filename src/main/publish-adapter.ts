@@ -7,13 +7,13 @@ import { describeToutiaoContentMismatch, verifyToutiaoContent } from './toutiao-
 import type { ToutiaoContentDiagnostic } from './toutiao-content-diagnostics.js';
 
 // WeChat uses the official draft API and never enters browser publication.
-type Platform = Exclude<AnyPlatform, 'wechat' | 'lieju'>;
+type Platform = Exclude<AnyPlatform, 'wechat' | 'lieju' | 'douyin'>;
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface PublishResult {
   status: 'success' | 'action_required' | 'result_uncertain';
-  platform: Platform;
+  platform: Platform | 'douyin';
   title: string;
   stage: string;
   errorCode?: string;

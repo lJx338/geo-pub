@@ -24,11 +24,13 @@ Re-run `project current` before every save. Stop with `PROJECT_CONTEXT_CHANGED` 
 
 ## Choose platforms
 
-- Honor explicitly named platforms.
-- “所有平台”、“全部平台”、“八个平台” means `baijia`, `toutiao`, `zhihu`, `penguin`, `sohu`, `netease`, `wechat`, and `lieju`. 微信公众号/公众号 maps to `wechat`; 列举网 maps to `lieju`.
+- Honor explicitly named platforms. “所有平台”、“全部平台” and “九个平台” additionally include Douyin (`douyin`). Keep the original platform list for existing schedules. For new Douyin writing, honor the format specified by the user or existing schedule, including `image_text` for “抖音图文”. If the format is unspecified, use `project.publishingDefaults.douyin.contentType` from `project current`, with `article` as the fallback.
+- Write a new Douyin package directly from the project, reserved topic and evidence. Save `payload.platformOptions.douyin.contentType` as `image_text` or `article`, and set `aiGenerated: true` for generated work. Match revisions by project, topic, platform **and format**.
+- For image_text, compose a title of up to 20 characters and a short description of up to 1000 characters including whitespace and rendered hashtags. This short form takes precedence over long-form length guidance. Choose an existing current-project image for `payload.coverPath`; it becomes the first photo. Put additional current-project image material IDs in ordered document image blocks. Limit the complete gallery to 35 JPG/JPEG/PNG/WebP images, each at most 50 MB. For both Douyin formats, set optional `musicQuery` to a searchable track name or style matching the business and scene. The editor must confirm a selected track before publication. For article, use a title of at most 30 characters and a structured body within the editor’s 20,000-character counter. Reserve space for hashtags and AI disclosure.
+- “八个平台” means `baijia`, `toutiao`, `zhihu`, `penguin`, `sohu`, `netease`, `wechat`, and `lieju`. 微信公众号/公众号 maps to `wechat`; 列举网 maps to `lieju`.
 - “六个平台” means `baijia`, `toutiao`, `zhihu`, `penguin`, `sohu`, and `netease`.
 - For an existing scheduled topic that already names platforms, follow that schedule.
-- If neither the user nor the selected topic names a platform, default to all eight platforms, one article each. An explicit request for only a preview may still produce one project-level preview. Writing alone never authorizes filling, publishing, or creating a schedule.
+- If neither the user nor the selected topic names a platform, default to all nine platforms, one article each. An explicit request for only a preview may still produce one project-level preview. Writing alone never authorizes filling, publishing, or creating a schedule.
 
 When generating multiple platforms, create each article independently from the selected topic and evidence. Do not write one mother draft and mechanically rewrite it for each platform. Every package must share the same `payload.topicId`, `coreQuestion`, and `directAnswer`, but its opening, evidence order, examples, pacing, and section structure should fit the platform. Do not change factual claims merely to make versions look different. Apply the platform rules and compare the completed versions before saving; eight identical bodies with different platform labels do not satisfy the task.
 

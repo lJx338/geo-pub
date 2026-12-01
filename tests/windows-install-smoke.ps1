@@ -68,10 +68,10 @@ try {
   }
   $instructions = & $discovery.cliPath instructions --json | ConvertFrom-Json
   $schema = & $discovery.cliPath schema --json | ConvertFrom-Json
-  if (-not $instructions.ok -or $instructions.data.platformOrder.Count -ne 8) {
+  if (-not $instructions.ok -or $instructions.data.platformOrder.Count -ne 9) {
     throw "CLI instructions are incomplete"
   }
-  if (-not $schema.ok -or $schema.data.article.platform.Count -ne 8) {
+  if (-not $schema.ok -or $schema.data.article.platform.Count -ne 9) {
     throw "CLI schema is incomplete"
   }
 

@@ -221,7 +221,7 @@ try {
   // packages, then the WeChat package through the same desktop API and history.
   await app.evaluate(() => { globalThis.__wechatDesktopTest.timeout = false; });
   const instructions = await cli(['instructions', '--json']);
-  assert.deepEqual(instructions.platformOrder, ['baijia', 'toutiao', 'zhihu', 'penguin', 'sohu', 'netease', 'wechat', 'lieju']);
+  assert.deepEqual(instructions.platformOrder, ['baijia', 'toutiao', 'zhihu', 'penguin', 'sohu', 'netease', 'wechat', 'lieju', 'douyin']);
   const topic = (await cli(['content', 'save', projectA], { kind: 'topic', title: '设备采购前如何核对需求', status: 'approved',
     payload: { coreQuestion: '设备采购前如何核对需求', directAnswer: '先核对工况和验收条件。', articleType: 'question' } })).item;
   const taskId = 'eight-platform-integration';

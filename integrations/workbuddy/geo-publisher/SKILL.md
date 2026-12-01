@@ -90,7 +90,7 @@ On Windows, perform one connectivity check and require a JSON response before co
 3. Run `validate` with the article JSON before any browser operation.
 4. For requests such as “看看效果”, “填充”, “预览”, or “不要发布”, run `fill` only.
 5. Run `publish` only when the user explicitly asks for real publishing. Set `confirmPublish` to `true` in that request. For `wechat`, always use `fill` to save a draft; formal publication and sending to followers are not supported. In a mixed authorized distribution task, publish only the requested supported platforms and report WeChat separately as a draft.
-6. Process multiple platforms serially in this order unless the user specifies another order: `baijia`, `toutiao`, `zhihu`, `penguin`, `sohu`, `netease`, `wechat`, `lieju`. All platforms means these eight; an explicit subset still takes precedence.
+6. Process multiple platforms serially in this order unless the user specifies another order: `baijia`, `toutiao`, `zhihu`, `penguin`, `sohu`, `netease`, `wechat`, `lieju`, `douyin`. All platforms means these nine; an explicit subset still takes precedence.
 7. Report the structured result for every platform.
 
 ## Build the article input
@@ -148,6 +148,8 @@ Use these platform mappings:
 - 网易号: `netease`
 - 微信公众号/公众号: `wechat`
 
+- 抖音创作者中心 uses `douyin`. Select one saved format for the task. Honor an explicit format for the task or schedule. When selecting a format for a topic without an explicit choice, use the current project's `publishingDefaults.douyin.contentType` if set. Match topic, project, platform and format before selecting the package. Pass the saved `payload.platformOptions.douyin` as `platformOptions.douyin` in validate/fill/publish together with the same document and coverPath. Each task requires contentType=image_text or article. Require verified background music before publishing either Douyin format. If the selected track cannot be confirmed, report that publication stopped before submission. Pass a specific track or style as musicQuery when available. Check music and location evidence and the platform receipt. Report review pending separately. On an uncertain submission reconcile in the current customer’s creator center.
+
 ## WeChat official-account drafts
 
 - The user connects their own account in GEO Publisher: 平台账号 → 微信公众号 → 连接设置 → 保存并测试连接. Credentials stay encrypted on that customer's computer. Do not ask for AppSecret in chat, article JSON, CLI arguments, or a separate configuration file. Browser scanning and API credentials are separate.
@@ -168,7 +170,7 @@ Use these platform mappings:
 
 ## Lieju manual submission
 
-- `lieju` is part of all eight platforms. Always use `fill`, even in an authorized all-platform publishing request. `publish` is unsupported.
+- `lieju` is part of the platform list. Always use `fill`, even in an authorized all-platform publishing request. `publish` is unsupported.
 - Read current-project `publishingDefaults.lieju`; direct users to Platform Accounts → Lieju settings if city/category/contact fields are missing. Never guess category IDs. Default price is the user-configured string `1`, not AI-generated pricing.
 - Filling writes the title and plain-text body, configured required fields and image attachments, then requests the captcha. A successful handoff returns `pending_manual`: report “已填充，待手动发布”. The USER completes the slider, checks the content and submits. Do not solve captcha, click submit, continue automatically after verification, or report publication success.
 - A pending page stays open during other platform tasks. Never refill it automatically; ask the user to finish or explicitly discard it by refreshing.

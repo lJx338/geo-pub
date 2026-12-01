@@ -214,7 +214,7 @@ func TestWechatDiscoveryAndOfflineValidation(t *testing.T) {
 	if err := json.Unmarshal(instructions(), &workflow); err != nil {
 		t.Fatal(err)
 	}
-	if len(workflow.PlatformOrder) != 8 || workflow.PlatformOrder[6] != "wechat" || len(workflow.DraftOnlyPlatforms) != 1 || workflow.DraftOnlyPlatforms[0] != "wechat" {
+	if len(workflow.PlatformOrder) != 9 || workflow.PlatformOrder[8] != "douyin" || workflow.PlatformOrder[6] != "wechat" || len(workflow.DraftOnlyPlatforms) != 1 || workflow.DraftOnlyPlatforms[0] != "wechat" {
 		t.Fatalf("unexpected platforms: %+v", workflow)
 	}
 	var schema struct {
@@ -228,7 +228,7 @@ func TestWechatDiscoveryAndOfflineValidation(t *testing.T) {
 	if err := json.Unmarshal(commandSchema(), &schema); err != nil {
 		t.Fatal(err)
 	}
-	if len(schema.Article.Platform) != 8 || len(schema.Commands["publish"].Platforms) != 6 {
+	if len(schema.Article.Platform) != 9 || len(schema.Commands["publish"].Platforms) != 7 {
 		t.Fatal("schema lost draft/publish distinction")
 	}
 	for _, platform := range schema.Commands["publish"].Platforms {

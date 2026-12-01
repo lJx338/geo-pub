@@ -4,7 +4,7 @@ import { articleDocumentSchema } from './article-document.js';
 import type { ContentFilter, ContentKind } from '../main/content-store.js';
 import { platformOptionsSchema, type PlatformOptions } from './platform-settings.js';
 
-export const PLATFORMS = ['baijia', 'toutiao', 'zhihu', 'penguin', 'sohu', 'netease', 'wechat', 'lieju'] as const;
+export const PLATFORMS = ['baijia', 'toutiao', 'zhihu', 'penguin', 'sohu', 'netease', 'wechat', 'lieju', 'douyin'] as const;
 export type Platform = (typeof PLATFORMS)[number];
 
 export const platformSchema = z.enum(PLATFORMS);
@@ -46,7 +46,10 @@ const articleRequest = {
   platformOptions: platformOptionsSchema,
 } as const;
 
-const articleRefinements = <T extends { platform: string; document: { title: string; tags: string[] }; coverPath: string }>(request: T, context: z.RefinementCtx) => {
+const articleRefinements = <T extends { platform: string; document: { title: string; tags: string[] }; coverPath: string; platformOptions: PlatformOptions }>(request: T, context: z.RefinementCtx) => {
+  if (request.platform === 'douyin' && !request.platformOptions.douyin) {
+    context.addIssue({ code: 'custom', path: ['platformOptions', 'douyin'], message: '请选择抖音图文或文章' });
+  }
   if (request.platform === 'lieju' && (request.document.title.length < 5 || request.document.title.length > 30)) {
     context.addIssue({ code: 'custom', path: ['document', 'title'], message: '列举网标题必须为 5～30 字' });
   }
@@ -87,7 +90,7 @@ export const controlRequestSchema = z.discriminatedUnion('action', [
   requestBase.extend({
     action: z.literal('draft.publish'),
     ...articleRequest,
-    platform: z.enum(['baijia', 'toutiao', 'zhihu', 'penguin', 'sohu', 'netease']),
+    platform: z.enum(['baijia', 'toutiao', 'zhihu', 'penguin', 'sohu', 'netease', 'douyin']),
     confirmPublish: z.literal(true),
   }).superRefine(articleRefinements),
 ]);

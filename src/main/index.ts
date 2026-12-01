@@ -137,7 +137,13 @@ async function runDesktop(): Promise<void> {
     if (!window.isDestroyed()) window.webContents.send('geo:attention-required', attention);
   }, () => {
     if (!window.isDestroyed()) window.webContents.send('geo:status-changed', { ...sessions.status(), busy: sessions.isBusy() || distributionRunning, cliPath, currentProject: projects.current() });
-  }, wechat);
+  }, wechat, (projectId) => {
+    const project = projects.get(projectId);
+    return {
+      companyName: project?.companyName || '', serviceArea: project?.serviceArea || '', industry: project?.industry || '',
+      materialPath: async (id) => String((await content.imageMaterial(projectId, id)).payload.sourcePath),
+    };
+  });
   if (projects.current()) await sessions.selectProject(projects.current()!.id);
   const updateManager = new UpdateManager(appVersion, () => sessions.isBusy() || distributionRunning, (status) => {
     if (status.phase === 'error') closingForUpdate = false;
@@ -547,6 +553,18 @@ async function runDesktop(): Promise<void> {
     if (!window.isDestroyed()) window.webContents.send('geo:status-changed', desktopStatus());
     try {
       return await distribution.run(input);
+    } finally {
+      distributionRunning = false;
+      if (!window.isDestroyed()) window.webContents.send('geo:status-changed', desktopStatus());
+    }
+  });
+  ipcMain.handle('geo:douyin-recheck', async (event, projectId: string, recordId: string) => {
+    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('操作来源无效');
+    ensureAppIdle('已有任务正在执行，请等待完成');
+    ensureCurrentContentProject(projectId);
+    distributionRunning = true;
+    try {
+      return await distribution.recheckDouyin(projectId, recordId, lookup => sessions.recheckDouyin(projectId, lookup));
     } finally {
       distributionRunning = false;
       if (!window.isDestroyed()) window.webContents.send('geo:status-changed', desktopStatus());

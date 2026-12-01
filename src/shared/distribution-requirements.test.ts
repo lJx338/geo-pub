@@ -7,11 +7,12 @@ const request = { id: '1', token: 'x'.repeat(32), projectId: '11111111-1111-4111
 
 describe('required publishing fields', () => {
   it.each(PLATFORMS.filter(platform => platform !== 'wechat' && platform !== 'lieju'))('%s requires cover in both fill and publish requests', platform => {
+    const platformOptions = platform === 'douyin' ? { douyin: { contentType: 'article' } } : {};
     for (const action of ['draft.fill', 'draft.publish']) {
       for (const coverPath of ['', '   ']) {
-        expect(controlRequestSchema.safeParse({ ...request, action, platform, coverPath }).success).toBe(false);
+        expect(controlRequestSchema.safeParse({ ...request, action, platform, platformOptions, coverPath }).success).toBe(false);
       }
-      expect(controlRequestSchema.safeParse({ ...request, action, platform, coverPath: '/tmp/cover.jpg' }).success).toBe(true);
+      expect(controlRequestSchema.safeParse({ ...request, action, platform, platformOptions, coverPath: '/tmp/cover.jpg' }).success).toBe(true);
     }
   });
 

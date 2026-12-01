@@ -14,6 +14,7 @@ const PLATFORM_DOMAINS: Record<Platform, string[]> = {
   netease: ['163.com', '126.net'],
   wechat: ['weixin.qq.com'],
   lieju: ['lieju.com'],
+  douyin: ['douyin.com'],
 };
 
 interface StoredCookie {

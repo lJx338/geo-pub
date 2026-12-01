@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ArticleDocument } from '../shared/article-document.js';
 import type { Platform } from '../shared/protocol.js';
-import type { PlatformOptions } from '../shared/platform-settings.js';
+import { publishingDefaultsSchema, type PlatformOptions } from '../shared/platform-settings.js';
 import { ContentStore } from './content-store.js';
 import { DistributionService } from './distribution-service.js';
 
@@ -29,6 +29,88 @@ async function setup() {
 }
 
 describe('desktop distribution service', () => {
+  it('uses the configured Douyin format and lets the current distribution override it', async () => {
+    const { article, executor, content } = await setup();
+    const savedOptions = { contentType: 'article', aiGenerated: false, musicQuery: '轻音乐' } as const;
+    await content.save(projectId, { id: article.id, kind: 'article', payload: { ...article.payload, platformOptions: { douyin: savedOptions } } });
+    const defaults = publishingDefaultsSchema.parse({ douyin: { contentType: 'image_text' } });
+    const fillOptions: Array<PlatformOptions['douyin']> = [];
+    const service = new DistributionService(content, {
+      ...executor,
+      fillDraft: async (_platform, _document, _coverPath, options) => {
+        fillOptions.push(options?.douyin);
+        return { status: 'filled' };
+      },
+    }, undefined, () => defaults);
+    const input = { projectId, articleId: article.id, platforms: ['douyin'] as Platform[], mode: 'fill' as const, coverPath: '/tmp/cover.png' };
+    const override = { contentType: 'article', aiGenerated: true } as const;
+    const first = await service.run(input);
+    const second = await service.run({ ...input, platformOptions: { douyin: override } });
+    const third = await service.run(input);
+    expect([first, second, third].map(result => result.records[0]?.payload.contentType)).toEqual(['image_text', 'article', 'image_text']);
+    const expectedDefault = { ...savedOptions, contentType: 'image_text' };
+    expect(fillOptions).toEqual([expectedDefault, override, expectedDefault]);
+    expect((await content.list(projectId, 'article'))[0]?.payload.platformOptions).toEqual({ douyin: savedOptions });
+    const legacy = await new DistributionService(content, executor).run(input);
+    expect(legacy.records[0]?.payload.contentType).toBe('article');
+  });
+
+  it('shares Douyin submission history between CLI and desktop, per format and revision', async () => {
+    const {article, executor, content} = await setup();
+    const service = new DistributionService(content, executor);
+    const direct = {projectId, platform: 'douyin', document, mode: 'publish', coverPath: '/tmp/cover.png',
+      platformOptions: {douyin: {contentType: 'article', aiGenerated: true}}} as const;
+    executor.publishDraft = async () => ({ status: 'result_uncertain' });
+    const attempts = await Promise.allSettled([service.runDirect(direct), service.runDirect(direct)]);
+    expect(attempts.filter(a => a.status === 'fulfilled')).toHaveLength(1);
+    const desktop = {projectId, articleId: article.id, platforms: ['douyin'] as Platform[], mode: 'publish' as const,
+      coverPath: direct.coverPath, confirmPublish: true, platformOptions: direct.platformOptions};
+    await expect(service.run(desktop)).rejects.toThrow('DISTRIBUTION_ALREADY_FINALIZED');
+    const photo = await service.run({...desktop, platformOptions:{douyin:{contentType:'image_text',aiGenerated:true}}});
+    expect(photo.records[0]?.payload.contentType).toBe('image_text');
+    await expect(service.runDirect({...direct,document:{...document,title:'修订后的作品'}})).resolves.toMatchObject({status:'result_uncertain'});
+  });
+
+  it('repairs the original Douyin record after a verified work match without publishing again', async () => {
+    const { article, content, executor } = await setup();
+    let submissions = 0;
+    const platformOptions = { douyin: { contentType: 'article', aiGenerated: true } } as const;
+    await content.save(projectId, { id: article.id, kind: 'article', platform: 'douyin', payload: { ...article.payload, platformOptions } });
+    executor.publishDraft = async () => {
+      submissions += 1;
+      return { status: 'action_required', primaryClicked: false, message: '请检查发布按钮和页面必填项' };
+    };
+    const service = new DistributionService(content, executor);
+    const request = { projectId, platform: 'douyin', document, mode: 'publish', coverPath: '/tmp/cover.png', platformOptions } as const;
+    await service.runDirect(request);
+    const [original] = await content.list(projectId, 'distribution');
+    expect(original?.status).toBe('action_required');
+    expect(await service.recheckDouyin(projectId, original!.id, async () => undefined)).toMatchObject({ matched: false, record: { status: 'action_required' } });
+    const verified = await service.recheckDouyin(projectId, original!.id, async lookup => {
+      expect(lookup).toMatchObject({ title: document.title, contentType: 'article' });
+      return { state: 'published', submittedAt: new Date(lookup.from).toISOString() };
+    });
+    expect(verified).toMatchObject({ matched: true, record: { id: original!.id, status: 'success', payload: {
+      initialOutcome: { status: 'action_required' }, evidence: { message: '已发布', stage: 'management_verified' },
+    } } });
+    expect((await content.list(projectId, 'article'))[0]?.status).toBe('published');
+    await expect(service.runDirect(request)).rejects.toThrow('DISTRIBUTION_ALREADY_FINALIZED');
+    expect(submissions).toBe(1);
+  });
+
+  it('records the confirmed Douyin platform state on automatic publication', async () => {
+    const { article, content, executor } = await setup();
+    const douyinWork = { state: 'published', submittedAt: '2026-12-01T02:32:00.000Z' };
+    executor.publishDraft = async () => ({ status: 'success', stage: 'management_verified', message: '已发布', douyinWork });
+    const service = new DistributionService(content, executor);
+    const input = { projectId, articleId: article.id, platforms: ['douyin'] as Platform[], mode: 'publish' as const,
+      coverPath: '/tmp/cover.png', confirmPublish: true, platformOptions: { douyin: { contentType: 'article' as const, aiGenerated: true } } };
+    await service.run(input);
+    expect((await content.list(projectId, 'distribution'))[0]).toMatchObject({
+      status: 'success', payload: { evidence: { douyinWork, message: '已发布' } },
+    });
+  });
+
   it.each(['fill', 'publish'] as const)('rejects empty Zhihu topics before %s in desktop and direct CLI execution', async mode => {
     const { article, executor, content, calls } = await setup();
     const emptyTopics = { ...document, tags: ['#'] };

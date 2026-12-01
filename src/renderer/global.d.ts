@@ -35,6 +35,7 @@ declare global {
       wechatTestConnection(projectId: string): Promise<WechatConnectionStatus>;
       wechatClearCredentials(projectId: string): Promise<WechatConnectionSettings>;
       wechatRecheckDraft(projectId: string, recordId: string): Promise<{ record: ContentItem }>;
+      douyinRecheck(projectId: string, recordId: string): Promise<{ record: ContentItem; matched: boolean }>;
       projects(): Promise<{ projects: Project[]; currentProject: Project | null }>;
       workspaceSnapshot(): Promise<{ revision: number; projects: Project[]; currentProject: Project | null; items: ContentItem[]; contentCounts: Record<string, number>; contentRepair: ContentRepairNotice | null }>;
       dataRevision(): Promise<number>;

@@ -36,12 +36,14 @@ const storeSchema = z.object({
 });
 
 export type Project = z.infer<typeof projectSchema>;
-export type ProjectInput = Partial<Omit<Project, 'id' | 'createdAt' | 'updatedAt' | 'archivedAt'>> & Pick<Project, 'name'>;
+export type ProjectInput = Partial<Omit<Project, 'id' | 'createdAt' | 'updatedAt' | 'archivedAt' | 'publishingDefaults'>>
+  & Pick<Project, 'name'> & { publishingDefaults?: Partial<Project['publishingDefaults']> };
 
 function storePath(): string { return join(dataDirectory(), 'projects.json'); }
 
 export class ProjectStore {
   private state: z.infer<typeof storeSchema> = { schemaVersion: 1, currentProjectId: null, projects: [] };
+  private pendingSave = Promise.resolve();
   constructor(private readonly path = storePath()) {}
 
   async load(): Promise<void> {
@@ -74,7 +76,8 @@ export class ProjectStore {
     const index = this.state.projects.findIndex((project) => project.id === id && !project.archivedAt);
     if (index < 0) throw new Error('PROJECT_NOT_FOUND: 找不到客户项目');
     const existing = this.state.projects[index]!;
-    const project = projectSchema.parse({ ...existing, ...input, id: existing.id, createdAt: existing.createdAt, updatedAt: new Date().toISOString() });
+    const publishingDefaults = { ...existing.publishingDefaults, ...input.publishingDefaults };
+    const project = projectSchema.parse({ ...existing, ...input, publishingDefaults, id: existing.id, createdAt: existing.createdAt, updatedAt: new Date().toISOString() });
     this.state.projects[index] = project;
     await this.save();
     return project;
@@ -121,11 +124,15 @@ export class ProjectStore {
 
   private find(id: string): Project | undefined { return this.state.projects.find((project) => project.id === id); }
 
-  private async save(): Promise<void> {
+  private save(): Promise<void> {
     const path = this.path;
     const temporary = `${path}.${process.pid}.new`;
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(temporary, JSON.stringify(this.state, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-    await replaceFile(temporary, path);
+    const snapshot = JSON.stringify(this.state, null, 2) + '\n';
+    this.pendingSave = this.pendingSave.catch(() => undefined).then(async () => {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(temporary, snapshot, { encoding: 'utf8', mode: 0o600 });
+      await replaceFile(temporary, path);
+    });
+    return this.pendingSave;
   }
 }

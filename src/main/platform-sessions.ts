@@ -16,6 +16,8 @@ import { evidenceDirectory } from './runtime-paths.js';
 import { setupStealthInjection, setupStealthSession, setupStealthUserAgent } from './stealth.js';
 import { fillToutiaoDraft } from './toutiao-adapter.js';
 import { fillZhihuDraft } from './zhihu-adapter.js';
+import { fillDouyinDraft, publishDouyinDraft, type DouyinContext } from './douyin-adapter.js';
+import { recheckDouyinWork, type DouyinWorkLookup } from './douyin-management.js';
 import { fillLiejuDraft } from './lieju-adapter.js';
 import { normalizeArticleTags, renderArticleDocument, type ArticleDocument } from '../shared/article-document.js';
 import { restorePlatformCookies, restorePlatformRendererStorage, snapshotPlatformCookies, snapshotPlatformRendererStorage, type RendererStorageSnapshot } from './cookie-vault.js';
@@ -32,6 +34,7 @@ const defaultPlatformUrls: Record<Platform, string> = {
   sohu: 'https://mp.sohu.com/mpfe/v4/contentManagement/news/addarticle?contentStatus=1',
   netease: 'https://mp.163.com/subscribe_v4/index.html#/article-publish',
   wechat: 'https://mp.weixin.qq.com/',
+  douyin: 'https://creator.douyin.com/creator-micro/content/upload',
   lieju: 'https://www.lieju.com/login/',
 };
 
@@ -242,6 +245,7 @@ export class PlatformSessions {
     private readonly onAttentionRequired: (attention: AttentionRequired) => void = () => undefined,
     private readonly onBusyChanged: (busy: boolean) => void = () => undefined,
     private readonly wechat?: WechatAdapter,
+    private readonly douyinContext?: (projectId: string) => DouyinContext,
   ) {
     this.executionHost = new BackgroundExecutionHost();
   }
@@ -482,9 +486,11 @@ export class PlatformSessions {
       this.executingPlatform = platform;
       managed.view.webContents.focus();
     }
-    const rendered = renderArticleDocument(document, platform);
+    const rendered = renderArticleDocument(platform === 'douyin' && options.douyin?.contentType === 'image_text' ? { ...document, blocks: document.blocks.filter(block => block.type !== 'image') } : document, platform);
     try {
-      const result = platform === 'lieju'
+      const result = platform === 'douyin'
+        ? await fillDouyinDraft(managed.view.webContents, document, coverPath, options.douyin, this.douyinContext?.(this.ensureProject()), PLATFORM_URLS.douyin)
+        : platform === 'lieju'
         ? await fillLiejuDraft(managed.view.webContents, document, coverPath, options.lieju)
         : platform === 'baijia'
         ? await fillBaijiaDraft(managed.view.webContents, document.title, rendered.html, coverPath, options.baijia)
@@ -528,10 +534,13 @@ export class PlatformSessions {
       const managed = this.background || this.views.get(platform);
       if (!managed || managed.platform !== platform) throw new Error(`PUBLISH_VIEW_MISSING: ${platform} 发布页面不存在`);
       try {
-        const result = await publishFilledDraft(managed.view.webContents, platform, document.title, renderArticleDocument(document, platform).html);
-        const screenshotPath = await this.captureEvidence(managed, `publish-${result.status}`);
+        const result = platform === 'douyin' ? await publishDouyinDraft(managed.view.webContents, document.title, PLATFORM_URLS.douyin) : await publishFilledDraft(managed.view.webContents, platform, document.title, renderArticleDocument(document, platform).html);
+        const screenshotPath = await this.captureEvidence(managed, `publish-${result.status}`).catch(() => null);
         if (result.status === 'action_required') await this.promoteForVisibleAttention(managed, result);
-        if (result.status === 'success' && this.background) await this.closeBackground();
+        if (result.status === 'success' && this.background) {
+          if (platform === 'douyin') await this.closeBackground().catch(() => undefined);
+          else await this.closeBackground();
+        }
         return { fill, ...withPublishEvidence(result, screenshotPath) };
       } catch (error) {
         const details = await this.captureFailureDetails(managed, 'publish-failure');
@@ -545,6 +554,33 @@ export class PlatformSessions {
         throw enrichedError;
       }
     });
+  }
+
+  async recheckDouyin(projectId: string, lookup: DouyinWorkLookup) {
+    return this.runExclusive(async () => {
+      this.ensureProject(projectId);
+      this.executingPlatform = 'douyin';
+      const managed = await this.createView('douyin', 'background');
+      const contents = managed.view.webContents;
+      this.attachBackground(managed);
+      const timeout = setTimeout(() => {
+        if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+      }, 26_000);
+      try {
+        await this.executionHost.prepare(contents);
+        return await recheckDouyinWork(contents, PLATFORM_URLS.douyin, lookup);
+      } catch (error) {
+        if (contents.isDestroyed()) throw new Error('DOUYIN_RECHECK_TIMEOUT: 抖音作品管理加载超时，请稍后重新核对');
+        throw error;
+      } finally {
+        clearTimeout(timeout);
+        managed.cancelled = true;
+        this.removeCookieSubscription(managed);
+        this.executionHost.detach(managed.view);
+        if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+        if (this.background?.host === 'background') this.attachBackground(this.background);
+      }
+    }, false);
   }
 
   async inspect(platform: Platform): Promise<PlatformStatus & { textStart: string; controls: unknown[]; editables: unknown[]; buttons: unknown[]; dialogs: unknown[]; storageEntryCount: number; attentionRequired: AttentionRequired | null }> {
@@ -627,12 +663,12 @@ export class PlatformSessions {
 
   private async createView(platform: Platform, host: ViewHost): Promise<ManagedView> {
     const projectId = this.ensureProject();
-    const useMinimalBrowserEnvironment = platform === 'toutiao' || platform === 'netease' || platform === 'wechat';
+    const useMinimalBrowserEnvironment = platform === 'douyin' || platform === 'toutiao' || platform === 'netease' || platform === 'wechat';
     const view = new WebContentsView({
       webPreferences: {
         partition: platformPartitionName(projectId, platform),
-        contextIsolation: platform === 'wechat',
-        sandbox: platform === 'wechat',
+        contextIsolation: platform === 'douyin' || platform === 'wechat',
+        sandbox: platform === 'douyin' || platform === 'wechat',
         nodeIntegration: false,
         backgroundThrottling: false,
         webSecurity: true,

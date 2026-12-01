@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { z } from 'zod';
 import { dataDirectory } from './runtime-paths.js';
+import { douyinPhotoIssue } from '../shared/douyin.js';
+import { platformOptionsSchema } from '../shared/platform-settings.js';
 import { articleDocumentSchema, type ArticleDocument } from '../shared/article-document.js';
 import { isValidReusePolicy, normalizeStoredReusePolicy, repairContentReusePolicies, type ContentRepairNotice } from './content-repair.js';
 import { materialDirectories, storeMaterialFile } from './material-storage.js';
@@ -144,6 +146,14 @@ export class ContentStore {
       const parsed = articleDocumentSchema.safeParse(document);
       if (!parsed.success) throw new Error(`ARTICLE_LAYOUT_INVALID: ${parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`);
       item.payload = { ...item.payload, document: parsed.data };
+    }
+    if (item.kind === 'article' && item.platform === 'douyin' && item.status === 'ready') {
+      const options = platformOptionsSchema.parse(item.payload.platformOptions);
+      if (!options.douyin) throw new Error('DOUYIN_TYPE_REQUIRED: 请为抖音稿件选择图文或文章');
+      const doc = articleDocumentSchema.parse(document);
+      const issue = options.douyin.contentType === 'image_text' ? douyinPhotoIssue(doc)
+        : [...doc.title].length > 30 ? '抖音文章标题最多 30 字' : null;
+      if (issue) throw new Error('DOUYIN_CONTENT_INVALID: ' + issue);
     }
     this.upsert(item);
     return item;
