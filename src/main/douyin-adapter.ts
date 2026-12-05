@@ -6,9 +6,9 @@ import type { WebContents } from 'electron';
 import { normalizeArticleTags, renderArticleDocument, type ArticleDocument } from '../shared/article-document.js';
 import { douyinDescription, douyinPhotoIssue } from '../shared/douyin.js';
 import type { PlatformOptions } from '../shared/platform-settings.js';
-import { douyinPage, type DouyinPageInput } from './douyin-page.js';
+import { douyinPage, type DouyinPageInput, type DouyinPublishBlock } from './douyin-page.js';
 import type { PublishResult } from './publish-adapter.js';
-import { douyinManagementPath, douyinWorkLabels, waitForDouyinWork, type DouyinWorkReceipt } from './douyin-management.js';
+import { douyinManagementPath, douyinWorkLabels, waitForDouyinWork, type DouyinWorkLookup, type DouyinWorkReceipt } from './douyin-management.js';
 
 export interface DouyinContext {
   companyName: string;
@@ -25,6 +25,21 @@ type Settings = NonNullable<PlatformOptions['douyin']>;
 type Page = (input: Omit<DouyinPageInput, 'origin'>) => Promise<ReturnType<typeof douyinPage>>;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const compact = (v: string) => v.replace(/[\s\u200b\ufeff]/g, '');
+const douyinPublishBlockMessages: Record<DouyinPublishBlock, string> = {
+  editor: '暂未识别到已填充的抖音编辑器',
+  title: '点击前核对到抖音编辑器的标题已变更',
+  body: '点击前核对到抖音编辑器的正文已变更',
+  images: '点击前未能复核正文配图或图文图片顺序',
+  cover: '点击前未能复核已应用的封面',
+  declaration: '点击前未能复核已选的内容声明',
+  music: '抖音作品发布前必须确认配乐。请在分发设置填写具体曲名或风格关键词，再检查所选配乐。',
+  dialog: '抖音编辑器仍有弹窗，发布按钮暂不可用',
+  notice: '编辑器已显示提交提示，请核对原作品的发布状态',
+  platform_error: '抖音编辑器提示存在需要处理的问题',
+  button_missing: '未识别到抖音编辑器的发布按钮',
+  button_disabled: '抖音发布按钮仍处于禁用状态',
+  button_ambiguous: '页面出现多个发布按钮，无法确认应点击的按钮',
+};
 
 function platformPage(contents: WebContents, entry: string): Page {
   const origin = new URL(entry).origin;
@@ -38,14 +53,14 @@ function platformPage(contents: WebContents, entry: string): Page {
   };
 }
 
-async function until<T>(probe: () => Promise<T | undefined>, timeout: number, message: string): Promise<T> {
+async function until<T>(probe: () => Promise<T | undefined>, timeout: number, message: string | (() => string)): Promise<T> {
   const end = Date.now() + timeout;
   do {
     const value = await probe();
     if (value !== undefined) return value;
     await sleep(200);
   } while (Date.now() < end);
-  throw new Error(message);
+  throw new Error(typeof message === 'string' ? message : message());
 }
 
 async function imageHash(path: string): Promise<string> {
@@ -170,10 +185,29 @@ export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocumen
   const paths = type === 'image_text' ? await douyinGallery(doc, coverPath, context) : [];
   if (type === 'article') await imageHash(coverPath);
   const page = platformPage(contents, entry);
-  // Each task enters the official upload hub afresh in the same customer session.
-  await contents.loadURL(entry);
-  const origin = new URL(entry).origin;
-  await until(async () => (await page({ action: 'tab', type })).ok || undefined, 30000, 'DOUYIN_ENTRY_UNAVAILABLE: 找不到发布入口，请检查账号权限');
+  const entryUrl = new URL(entry);
+  const loadEntry = async () => {
+    try {
+      await contents.loadURL(entry);
+    } catch (error) {
+      if (!(error instanceof Error) || !/^ERR_ABORTED \(-3\)/.test(error.message)) throw error;
+      throw new Error('DOUYIN_ENTRY_NAVIGATION_ABORTED: 打开抖音发布入口时导航被取消（ERR_ABORTED -3）', { cause: error });
+    }
+  };
+  const entryUnavailable = 'DOUYIN_ENTRY_UNAVAILABLE: 抖音发布页未加载出所选格式的入口';
+  const chooseFormat = () => until(async () => (await page({ action: 'tab', type })).ok || undefined, 30_000, entryUnavailable);
+  await loadEntry();
+  try {
+    await chooseFormat();
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== entryUnavailable || contents.isDestroyed()) throw error;
+    const current = new URL(contents.getURL() || 'about:blank');
+    // A stalled landing page can be refreshed before anything has been filled.
+    if (current.origin !== entryUrl.origin || current.pathname !== entryUrl.pathname) throw error;
+    await loadEntry();
+    await chooseFormat();
+  }
+  const origin = entryUrl.origin;
   const snapshot = () => page({ action: 'state', type, kind: 'music' });
   const getFile = () => page({ action: 'file', type });
   let expectedPictures: string[] = [];
@@ -181,13 +215,22 @@ export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocumen
     for (const path of paths) {
       if (!expectedPictures.length) await until(async () => (await getFile()).ok || undefined, 6000, 'DOUYIN_UPLOAD_MISSING: 未找到图文图片上传框');
       if ((await snapshot()).pictures.length !== expectedPictures.length) throw new Error('DOUYIN_GALLERY_CHANGED: 图片列表内容不符');
-      await uploadEditorImage(contents, page, origin, path, type);
-      const next = await until(async () => {
-        const s = await snapshot();
-        if (s.error) throw new Error('DOUYIN_UPLOAD_FAILED: ' + s.error);
-        return s.pictures.length === expectedPictures.length + 1 && expectedPictures.every((src, i) => src === s.pictures[i]) ? s.pictures : undefined;
-      }, 15000, 'DOUYIN_UPLOAD_FAILED: 未确认图片已按顺序加入');
-      expectedPictures = next;
+      const index = expectedPictures.length + 1;
+      try {
+        await uploadEditorImage(contents, page, origin, path, type);
+      } catch (error) {
+        if (error instanceof Error && /^DOUYIN_[A-Z_]+:/.test(error.message)) throw error;
+        throw new Error(`DOUYIN_UPLOAD_FAILED: 未能把第 ${index}/${paths.length} 张图交给抖音编辑器`, { cause: error });
+      }
+      let visibleThumbnails = 0;
+      let verifiedPictures = 0;
+      expectedPictures = await until(async () => {
+        const state = await snapshot();
+        if (state.error) throw new Error(`DOUYIN_UPLOAD_FAILED: 第 ${index}/${paths.length} 张图，抖音页面提示：${state.error}`);
+        visibleThumbnails = state.pictureSlots;
+        verifiedPictures = state.pictures.length;
+        if (verifiedPictures === index && expectedPictures.every((src, i) => src === state.pictures[i])) return state.pictures;
+      }, 15000, () => `DOUYIN_UPLOAD_FAILED: 第 ${index}/${paths.length} 张图已交给编辑器，校验超时（可见缩略图候选 ${visibleThumbnails}，已读到图片 ${verifiedPictures}）`);
     }
   }
   let enteredArticle = false;
@@ -211,9 +254,9 @@ export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocumen
     await uploadEditorImage(contents, page, origin, coverPath, type);
     let confirmed = false;
     await until(async () => {
-      if (!confirmed) confirmed = (await page({ action: 'confirmCover', type })).ok;
-      const cover = (await snapshot()).cover;
-      return cover && cover !== previousCover ? cover : undefined;
+      const state = await page({ action: confirmed ? 'coverState' : 'confirmCover', type });
+      confirmed ||= state.ok;
+      return !state.coverEditing && state.cover && state.cover !== previousCover ? state.cover : undefined;
     }, 35000, 'DOUYIN_COVER_NOT_APPLIED: 文章封面尚未应用');
   }
   if (settings.aiGenerated && !discloseInArticle && !(await snapshot()).declaration.match(/内容由\s*AI\s*生成/i)) {
@@ -245,7 +288,10 @@ export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocumen
   return { status: 'filled', message: '抖音编辑器已填充并核对', contentType: type, coverUploaded: true, coverStatus: 'applied', verified: true, imageCount: paths.length, music: describeOption(music), location: describeOption(location) };
 }
 
-export async function publishDouyinDraft(contents: WebContents, title: string, entry: string): Promise<PublishResult & { douyinWork?: DouyinWorkReceipt }> {
+export async function publishDouyinDraft(
+  contents: WebContents, title: string, entry: string,
+  recheck: (lookup: DouyinWorkLookup) => Promise<DouyinWorkReceipt | undefined>,
+): Promise<PublishResult & { douyinWork?: DouyinWorkReceipt }> {
   const page = platformPage(contents, entry);
   let primaryClicked = false, confirmationClicked = false;
   const result = (status: PublishResult['status'], stage: string, message: string): PublishResult => ({
@@ -253,26 +299,44 @@ export async function publishDouyinDraft(contents: WebContents, title: string, e
   });
   const verified = verifiedDrafts.get(contents);
   verifiedDrafts.delete(contents);
-  const baseline = await page({ action: 'state', kind: 'music' });
-  if (!verified || baseline.notice || baseline.title !== title) return result('action_required', 'editor_changed', '编辑器已变化，请核对作品');
-  if (!verified.musicSelection || baseline.applied !== verified.musicSelection) {
-    return {
-      ...result('action_required', 'music_required', '抖音作品发布前必须确认配乐。请在分发设置填写具体曲名或风格关键词，再检查所选配乐。'),
-      errorCode: 'DOUYIN_MUSIC_REQUIRED',
-    };
+  if (!verified) return result('action_required', 'editor_changed', douyinPublishBlockMessages.editor);
+  if (!verified.musicSelection) {
+    return { ...result('action_required', 'music_required', douyinPublishBlockMessages.music), errorCode: 'DOUYIN_MUSIC_REQUIRED' };
   }
-  const submittedAt = Date.now();
-  try {
-    primaryClicked = true;
-    if (!(await page({ action: 'publish', title, verified, kind: 'music' })).ok) {
-      primaryClicked = false;
-      return result('action_required', 'publish_blocked', '请检查发布按钮和页面必填项');
+  const readyDeadline = Date.now() + 8_000;
+  let submittedAt = Date.now();
+  let blocked: Awaited<ReturnType<Page>> | undefined;
+  while (Date.now() < readyDeadline) {
+    submittedAt = Date.now();
+    try {
+      const attempt = await page({ action: 'publish', title, verified, type: verified.contentType, kind: 'music' });
+      if (attempt.ok) {
+        primaryClicked = true;
+        break;
+      }
+      blocked = attempt;
+      if (blocked.publishBlock === 'notice') break;
+    } catch (error) {
+      if (error instanceof Error && /^DOUYIN_(?:(?:LOGIN|PERMISSION|VERIFICATION)_REQUIRED|PAGE_CHANGED):/.test(error.message)) throw error;
+      // Navigation can detach the frame after a successful click. Only retry
+      // when the renderer explicitly reported that it did not click.
+      primaryClicked = true;
+      break;
     }
-  } catch { /* The renderer can navigate immediately after receiving the click. */ }
+    await sleep(200);
+  }
+  if (!primaryClicked) {
+    const reason = blocked?.publishBlock ?? 'editor';
+    const message = reason === 'platform_error' && blocked?.error ? blocked.error : douyinPublishBlockMessages[reason];
+    return reason === 'music'
+      ? { ...result('action_required', 'music_required', message), errorCode: 'DOUYIN_MUSIC_REQUIRED' }
+      : { ...result('action_required', 'publish_blocked', message), errorCode: `DOUYIN_PUBLISH_${reason.toUpperCase()}` };
+  }
   const managementUrl = new URL(douyinManagementPath, entry).href;
   const end = Date.now() + 15000;
-  const lookup = { title, contentType: verified.contentType, from: submittedAt, to: end + 1 };
+  const lookup = { title, contentType: verified.contentType, from: submittedAt, to: submittedAt + 3 * 60_000 };
   const verifiedResult = (work: DouyinWorkReceipt) => ({ ...result('success', 'management_verified', douyinWorkLabels[work.state]), douyinWork: work });
+  let uncertain = result('result_uncertain', 'result_check', '已触发抖音提交，平台回执待确认');
   while (!contents.isDestroyed() && Date.now() < end) {
     await sleep(250);
     try {
@@ -289,12 +353,18 @@ export async function publishDouyinDraft(contents: WebContents, title: string, e
         const work = await waitForDouyinWork(contents, entry, lookup, end, true).catch(() => undefined);
         return work ? verifiedResult(work) : submission;
       }
-      if (s.error) return result(/请填写|请上传|字数超出|格式不符合/.test(s.error) ? 'action_required' : 'result_uncertain', 'publish_blocked', s.error);
+      if (s.error) {
+        if (/请填写|请上传|字数超出|格式不符合/.test(s.error)) return result('action_required', 'publish_blocked', s.error);
+        uncertain = result('result_uncertain', 'publish_blocked', s.error);
+        break;
+      }
       if (s.confirmation && !confirmationClicked) {
         confirmationClicked = true;
-        await page({ action: 'confirmPublish' });
+        if (!(await page({ action: 'confirmPublish' })).ok) confirmationClicked = false;
       }
     } catch { /* Keep reading through a navigation. Never repeat the submission click. */ }
   }
-  return result('result_uncertain', 'result_check', '已触发发布，尚未核实平台回执，请在作品管理中核对');
+  const work = await recheck(lookup).catch(() => undefined);
+  if (work) return { ...verifiedResult(work), url: managementUrl };
+  return { ...uncertain, url: contents.isDestroyed() ? uncertain.url : contents.getURL(), confirmationClicked };
 }

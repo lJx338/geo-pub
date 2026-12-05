@@ -6,6 +6,7 @@ import { ContentStore, type ContentInput, type ContentItem } from './content-sto
 import { platformOptionsSchema, resolveBaijiaSettings, resolveDouyinDistributionOptions, resolveLiejuSettings, type PlatformOptions, type PublishingDefaults } from '../shared/platform-settings.js';
 import { writeDistributionDiagnostic } from './diagnostic-bundle.js';
 import { douyinWorkLabels, type DouyinWorkLookup, type DouyinWorkReceipt } from './douyin-management.js';
+import { douyinRecheckWindowMs, shouldAutoRecheckDouyin } from '../shared/distribution-diagnostics.js';
 
 type DistributionExecutor = {
   ensureProject(projectId?: string): string;
@@ -322,6 +323,16 @@ export class DistributionService {
     }
   }
 
+  async recheckPendingDouyin(projectId: string, lookup: (input: DouyinWorkLookup) => Promise<DouyinWorkReceipt | undefined>) {
+    this.executor.ensureProject(projectId);
+    const records = await this.content.list(projectId, 'distribution', { platform: 'douyin' });
+    for (const record of records) {
+      if (shouldAutoRecheckDouyin(record)) {
+        await this.recheckDouyin(projectId, record.id, lookup).catch(() => undefined);
+      }
+    }
+  }
+
   async recheckDouyin(projectId: string, recordId: string, lookup: (input: DouyinWorkLookup) => Promise<DouyinWorkReceipt | undefined>) {
     this.executor.ensureProject(projectId);
     const records = await this.content.list(projectId, 'distribution');
@@ -334,7 +345,7 @@ export class DistributionService {
     if (!['action_required', 'result_uncertain', 'success'].includes(record.status)) throw new Error('这条分发记录无法重新核对');
     const from = Date.parse(String(record.payload.startedAt ?? record.createdAt));
     const completed = Date.parse(String(record.payload.completedAt ?? record.updatedAt));
-    const latest = completed + (evidence?.primaryClicked === false ? 10 : 2) * 60_000;
+    const latest = completed + (evidence?.primaryClicked === false ? douyinRecheckWindowMs : 2 * 60_000);
     const nextAttempt = Math.min(...records.filter(item => item.id !== record.id && item.platform === 'douyin' && item.title === record.title
       && item.payload.mode === 'publish' && item.payload.contentType === contentType)
       .map(item => Date.parse(String(item.payload.startedAt ?? item.createdAt))).filter(time => time > from));
@@ -347,8 +358,7 @@ export class DistributionService {
     const saved = await this.content.save(projectId, {
       id: record.id, kind: 'distribution', status: 'success', platform: 'douyin',
       payload: { ...record.payload, evidence: {
-        stage: 'management_verified', message: douyinWorkLabels[work.state], douyinWork: work,
-        contentType, music: evidence?.music, location: evidence?.location,
+        ...evidence, stage: 'management_verified', message: douyinWorkLabels[work.state], douyinWork: work, contentType,
       }, initialOutcome: record.payload.initialOutcome ?? { status: record.status, evidence, error: record.payload.error, diagnosticPath: record.payload.diagnosticPath },
         recheckedAt: new Date().toISOString(), error: undefined, diagnosticPath: undefined },
     });

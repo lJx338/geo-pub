@@ -1155,6 +1155,7 @@ func instructions() json.RawMessage {
 			"Report publish status=success as confirmed submission, not necessarily review approval; screenshotPath=null or screenshotStatus=unavailable only means screenshot evidence is missing and must not downgrade success",
 			"A later inspect can open a fresh editor and same-title drafts may coexist with published articles; reconcile conflicts against content list <projectId> distribution for the matching platform, article and task time, never automatically republish",
 			"Never republish automatically when status=result_uncertain; reconcile first",
+			"After a confirmed Douyin publish click with no receipt yet, the desktop automatically checks the original work. Read the same distribution record for updates and report douyinWork.state accurately",
 			"Before generating an article, list topics with auto-selectable=true and reserve exactly one topic with a unique task id",
 			"Generate each requested platform article independently from the same reserved topic and evidence, with the same topicId, coreQuestion and directAnswer; use geo-article-writer platform-rules.md",
 			"All platforms includes douyin; preserve explicitly selected platforms and existing schedules. For douyin use one contentType per task, image_text or article; writing alone does not authorize filling or publishing",

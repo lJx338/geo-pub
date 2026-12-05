@@ -111,6 +111,33 @@ describe('desktop distribution service', () => {
     });
   });
 
+  it('updates a pending Douyin submission automatically when a later lookup finds the same work', async () => {
+    const { article, content, executor, calls } = await setup();
+    const previousPublish = executor.publishDraft;
+    executor.publishDraft = async (platform) => {
+      await previousPublish(platform);
+      return { status: 'result_uncertain', stage: 'result_check', primaryClicked: true, confirmationClicked: false };
+    };
+    const service = new DistributionService(content, executor);
+    const { records: [original] } = await service.run({ projectId, articleId: article.id, platforms: ['douyin'], mode: 'publish',
+      coverPath: '/tmp/cover.png', confirmPublish: true, platformOptions: { douyin: { contentType: 'article', aiGenerated: true } } });
+    expect(original?.status).toBe('result_uncertain');
+    await service.recheckPendingDouyin(projectId, async () => undefined);
+    expect((await content.list(projectId, 'distribution'))[0]?.status).toBe('result_uncertain');
+
+    await service.recheckPendingDouyin(projectId, async lookup => {
+      expect(lookup).toMatchObject({ title: document.title, contentType: 'article' });
+      return { state: 'in_review', submittedAt: new Date(lookup.from).toISOString() };
+    });
+    const records = await content.list(projectId, 'distribution');
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ id: original?.id, status: 'success', payload: {
+      initialOutcome: { status: 'result_uncertain' }, evidence: { primaryClicked: true, message: '已提交审核', douyinWork: { state: 'in_review' } },
+    } });
+    expect((await content.list(projectId, 'article'))[0]?.status).toBe('published');
+    expect(calls).toEqual([{ mode: 'publish', platform: 'douyin' }]);
+  });
+
   it.each(['fill', 'publish'] as const)('rejects empty Zhihu topics before %s in desktop and direct CLI execution', async mode => {
     const { article, executor, content, calls } = await setup();
     const emptyTopics = { ...document, tags: ['#'] };

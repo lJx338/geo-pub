@@ -1,4 +1,5 @@
 export type DistributionDiagnosisTone = 'success' | 'warning' | 'danger' | 'neutral';
+export const douyinRecheckWindowMs = 10 * 60_000;
 
 export interface DistributionDiagnosisRecord {
   platform?: string;
@@ -13,6 +14,8 @@ export interface DistributionDiagnosisRecord {
       mediaId?: string;
       saved?: boolean;
       verified?: boolean;
+      primaryClicked?: boolean;
+      douyinWork?: { state?: string };
       stage?: string;
       message?: string;
       url?: string;
@@ -32,6 +35,17 @@ export interface DistributionDiagnosis {
   code: string;
   stage: string;
   evidence: string[];
+}
+
+export function shouldAutoRecheckDouyin(
+  record: { platform?: string; status?: string; updatedAt?: string; payload?: Record<string, unknown> },
+  now = Date.now(),
+): boolean {
+  const payload = record.payload;
+  if (record.platform !== 'douyin' || record.status !== 'result_uncertain' || payload?.mode !== 'publish') return false;
+  const evidence = payload.evidence as { primaryClicked?: boolean } | undefined;
+  const completedAt = typeof payload.completedAt === 'string' ? payload.completedAt : record.updatedAt;
+  return evidence?.primaryClicked === true && Date.parse(completedAt ?? '') >= now - douyinRecheckWindowMs;
 }
 
 const platformLabels: Record<string, string> = {
@@ -157,11 +171,14 @@ export function buildDistributionDiagnosis(record: DistributionDiagnosisRecord):
       code, stage: normalize(evidence.stage) || 'wechat_draft',
     };
   } else if (status === 'success') {
-    result = { tone: 'success', title: `${platformLabel(record.platform || '')}已确认发布`, summary: message || '已完成发布并检测到成功状态。', nextAction: '可以在平台后台查看文章。', retry: '无需重试。', code: 'SUCCESS', stage: normalize(evidence.stage) || 'success' };
+    const douyinSubmission = record.platform === 'douyin' && evidence.douyinWork?.state;
+    const title = douyinSubmission === 'in_review' ? '抖音作品已提交审核' : douyinSubmission === 'submitted' ? '抖音作品已提交' : `${platformLabel(record.platform || '')}已确认发布`;
+    result = { tone: 'success', title, summary: message || title, nextAction: '可以在平台后台查看文章。', retry: '无需重试。', code: 'SUCCESS', stage: normalize(evidence.stage) || 'success' };
   } else if (status === 'filled') {
     result = { tone: 'success', title: `${platformLabel(record.platform || '')}已填充草稿`, summary: message || '内容已写入平台编辑器，但尚未点击发布。', nextAction: '打开平台检查标题、正文、封面和声明。', retry: '检查无误后再执行真实发布。', code: 'DRAFT_FILLED', stage: normalize(evidence.stage) || 'fill' };
   } else if (status === 'result_uncertain') {
-    result = { tone: 'warning', title: `${platformLabel(record.platform || '')}结果待确认`, summary: message || '程序无法确认平台最终状态。', nextAction: '去平台作品管理按标题核对状态。', retry: '核对完成前禁止再次点击发布。', code: code || 'RESULT_UNCERTAIN', stage: normalize(evidence.stage) || 'result_check' };
+    const nextAction = shouldAutoRecheckDouyin(record) ? '工作台正在自动查询原作品的回执。' : '去平台作品管理按标题核对状态。';
+    result = { tone: 'warning', title: `${platformLabel(record.platform || '')}结果待确认`, summary: message || '程序无法确认平台最终状态。', nextAction, retry: '核对完成前禁止再次点击发布。', code: code || 'RESULT_UNCERTAIN', stage: normalize(evidence.stage) || 'result_check' };
   } else if (status === 'action_required') {
     result = failedDiagnosis(record, code, message);
     result = { ...result, tone: 'warning' };

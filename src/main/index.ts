@@ -689,11 +689,23 @@ async function runDesktop(): Promise<void> {
   setTimeout(runMaintenanceIfIdle, 15_000).unref();
   const maintenanceTimer = setInterval(runMaintenanceIfIdle, 24 * 60 * 60 * 1000);
   maintenanceTimer.unref();
+  let checkingDouyin = false;
+  const douyinReceiptTimer = setInterval(() => {
+    const projectId = sessions.currentProjectId();
+    if (!projectId || checkingDouyin || shuttingDown || distributionRunning || sessions.isBusy()) return;
+    checkingDouyin = true;
+    void distribution.recheckPendingDouyin(projectId, (lookup) => {
+      if (shuttingDown || distributionRunning || sessions.isBusy() || sessions.currentProjectId() !== projectId) return Promise.resolve(undefined);
+      return sessions.recheckDouyin(projectId, lookup, 12_000);
+    }).catch(() => undefined).finally(() => { checkingDouyin = false; });
+  }, 35_000);
+  douyinReceiptTimer.unref();
   app.on('before-quit', (event) => {
     if (shuttingDown) return;
     event.preventDefault();
     shuttingDown = true;
     clearInterval(maintenanceTimer);
+    clearInterval(douyinReceiptTimer);
     updateManager.stop();
     void Promise.all([
       sessions.flushStorage(),

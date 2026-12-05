@@ -66,6 +66,7 @@ interface ManagedView {
 
 const MAX_RESIDENT_INTERACTIVE_VIEWS = 1;
 const OPERATION_TIMEOUT_MS = 4 * 60 * 1000;
+const DOUYIN_PUBLISH_RECHECK_MS = 120_000;
 
 export function pickEvictionCandidate(
   views: Array<{ platform: Platform; lastUsedAt: number }>,
@@ -320,12 +321,13 @@ export class PlatformSessions {
       }
       throw new Error('PUBLISHER_BUSY: 发布任务运行中，请等待任务完成后再打开平台页面');
     }
-    if (this.background?.platform === platform) {
+    let managed = this.views.get(platform);
+    if (this.background?.platform === platform && platform === 'douyin') {
+      this.showRunningPlatform(this.background);
+    } else if (this.background?.platform === platform) {
       await this.promoteBackground(platform);
       return this.platformStatus(platform);
-    }
-    let managed = this.views.get(platform);
-    if (!managed) {
+    } else if (!managed) {
       await this.evictIdleInteractiveView(platform);
       this.ensureProject(projectId);
       managed = await this.createView(platform, 'interactive');
@@ -341,7 +343,7 @@ export class PlatformSessions {
       // slow fonts, analytics and iframes must not hold the open-platform IPC.
       this.attachInteractive(managed);
       this.startInteractiveNavigation(managed, PLATFORM_URLS[platform]);
-    } else if (this.activePlatform !== platform) {
+    } else if (this.activeManagedView() !== managed) {
       this.attachInteractive(managed);
     }
     if (this.window.isMinimized()) this.window.restore();
@@ -358,19 +360,13 @@ export class PlatformSessions {
 
   hideActivePlatform(): DesktopStatus {
     if (this.isBusy()) throw new Error('PUBLISHER_BUSY: 平台任务正在执行，请先最小化窗口，任务完成后再返回工作台');
-    const activePlatform = this.activePlatform;
-    const managed = activePlatform ? this.views.get(activePlatform) : undefined;
-    if (managed) {
-      managed.lastUsedAt = Date.now();
-      managed.view.setVisible(false);
-      managed.view.webContents.setBackgroundThrottling(true);
-      this.window.contentView.removeChildView(managed.view);
-    }
+    const managed = this.activeManagedView();
+    if (managed) this.detachInteractive(managed);
     this.activePlatform = null;
     // Discard any other unfinished view; it must never appear over a different
     // workspace module after the user has left the platform.
     for (const pending of [...this.views.values()]) {
-      if (pending !== managed && pending.host === 'interactive' && pending.loading) {
+      if (pending.platform !== managed?.platform && pending.host === 'interactive' && pending.loading) {
         pending.cancelled = true;
         this.closeInteractiveView(pending);
       }
@@ -413,7 +409,8 @@ export class PlatformSessions {
     await managed.partition.flushStorageData();
     if (this.isBusy()) throw new Error('PUBLISHER_BUSY: 任务执行中，不能重新打开平台');
     if (this.activeManagedView() !== managed) return this.status();
-    this.closeInteractiveView(managed);
+    if (managed === this.background) await this.closeBackground();
+    else this.closeInteractiveView(managed);
     await this.open(platform);
     return this.status();
   }
@@ -446,7 +443,7 @@ export class PlatformSessions {
         options: { author: options.wechat?.author },
       }));
     }
-    return await this.runExclusive(() => this.fillDraftInternal(platform, document, coverPath, options));
+    return await this.runExclusive(async () => (await this.fillDraftInternal(platform, document, coverPath, options)).fill);
   }
 
   /** API tasks share the existing project/busy lock without starting a browser editor. */
@@ -461,7 +458,7 @@ export class PlatformSessions {
     }, false);
   }
 
-  private async fillDraftInternal(platform: Exclude<Platform, 'wechat'>, document: ArticleDocument, coverPath: string, options: PlatformOptions = {}): Promise<unknown> {
+  private async fillDraftInternal(platform: Exclude<Platform, 'wechat'>, document: ArticleDocument, coverPath: string, options: PlatformOptions = {}) {
     assertDistributionInput([platform], document.tags, coverPath);
     // The previous implementation deliberately kept minimized jobs in the
     // hidden BackgroundExecutionHost. That prevents coordinate, clipboard and
@@ -474,15 +471,15 @@ export class PlatformSessions {
     // image blocks is replaced across blocks. A fresh WebContents keeps the
     // project session/login but gives every job a clean editor instance.
     if (platform === 'netease') await this.resetPlatformViewForFreshDraft(platform);
-    let managed = await this.openBackground(platform);
+    const managed = await this.openBackground(platform, platform === 'douyin');
     if (platform === 'netease') await this.restoreRendererStorage(managed.view.webContents);
     // A Windows editor must be attached to the visible main window. On other
     // platforms we retain the background path when the user has hidden GEO
     // Publisher, as it does not require foreground native input there.
     if (keepVisible) {
       this.revealPlatformAutomationWindow();
-      await this.promoteBackground(platform);
-      managed = this.views.get(platform) || managed;
+      if (platform === 'douyin') this.showRunningPlatform(managed);
+      else await this.promoteBackground(platform);
       this.executingPlatform = platform;
       managed.view.webContents.focus();
     }
@@ -510,7 +507,8 @@ export class PlatformSessions {
         this.recordAttention({ platform, code: 'MANUAL_SUBMISSION_REQUIRED', message: result.message, url: managed.view.webContents.getURL() });
       }
       assertRequiredFillFields(platform, result);
-      return await this.captureFillEvidence(managed, { ...result, structure: rendered.structuralExpectations });
+      const fill = await this.captureFillEvidence(managed, { ...result, structure: rendered.structuralExpectations });
+      return { managed, fill };
     } catch (error) {
       const details = await this.captureFailureDetails(managed, 'fill-failure');
       const enrichedError = this.attachErrorDetails(error, details);
@@ -529,15 +527,26 @@ export class PlatformSessions {
     if (platform === 'lieju') throw new Error('LIEJU_MANUAL_ONLY: 列举网仅支持自动填充，验证和提交发布由用户手动完成');
     if (platform === 'wechat') throw new Error('WECHAT_DRAFT_ONLY: 微信公众号目前仅支持保存草稿');
     return await this.runExclusive(async () => {
-      const fill = await this.fillDraftInternal(platform, document, coverPath, options);
+      const operationDeadline = Date.now() + OPERATION_TIMEOUT_MS;
+      const { fill, managed } = await this.fillDraftInternal(platform, document, coverPath, options);
       assertRequiredFillFields(platform, fill);
-      const managed = this.background || this.views.get(platform);
-      if (!managed || managed.platform !== platform) throw new Error(`PUBLISH_VIEW_MISSING: ${platform} 发布页面不存在`);
+      if (managed.cancelled || managed.view.webContents.isDestroyed()) throw new Error(`PUBLISH_VIEW_MISSING: ${platform} 发布页面不存在`);
       try {
-        const result = platform === 'douyin' ? await publishDouyinDraft(managed.view.webContents, document.title, PLATFORM_URLS.douyin) : await publishFilledDraft(managed.view.webContents, platform, document.title, renderArticleDocument(document, platform).html);
-        const screenshotPath = await this.captureEvidence(managed, `publish-${result.status}`).catch(() => null);
+        let receiptScreenshot: string | null | undefined;
+        const result = platform === 'douyin'
+          ? await publishDouyinDraft(managed.view.webContents, document.title, PLATFORM_URLS.douyin, async (lookup) => {
+            if (managed.cancelled) return;
+            const deadline = Math.min(Date.now() + DOUYIN_PUBLISH_RECHECK_MS, operationDeadline - 8_000);
+            return this.readDouyinReceipt(lookup, deadline, async (receiptView) => {
+              receiptScreenshot = await this.captureEvidence(receiptView, 'publish-success').catch(() => null);
+            });
+          })
+          : await publishFilledDraft(managed.view.webContents, platform, document.title, renderArticleDocument(document, platform).html);
+        const screenshotPath = receiptScreenshot === undefined
+          ? await this.captureEvidence(managed, `publish-${result.status}`).catch(() => null)
+          : receiptScreenshot;
         if (result.status === 'action_required') await this.promoteForVisibleAttention(managed, result);
-        if (result.status === 'success' && this.background) {
+        if (result.status === 'success' && this.background === managed) {
           if (platform === 'douyin') await this.closeBackground().catch(() => undefined);
           else await this.closeBackground();
         }
@@ -556,31 +565,35 @@ export class PlatformSessions {
     });
   }
 
-  async recheckDouyin(projectId: string, lookup: DouyinWorkLookup) {
+  async recheckDouyin(projectId: string, lookup: DouyinWorkLookup, waitMs = 22_000) {
     return this.runExclusive(async () => {
       this.ensureProject(projectId);
       this.executingPlatform = 'douyin';
-      const managed = await this.createView('douyin', 'background');
-      const contents = managed.view.webContents;
-      this.attachBackground(managed);
-      const timeout = setTimeout(() => {
-        if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
-      }, 26_000);
-      try {
-        await this.executionHost.prepare(contents);
-        return await recheckDouyinWork(contents, PLATFORM_URLS.douyin, lookup);
-      } catch (error) {
-        if (contents.isDestroyed()) throw new Error('DOUYIN_RECHECK_TIMEOUT: 抖音作品管理加载超时，请稍后重新核对');
-        throw error;
-      } finally {
-        clearTimeout(timeout);
-        managed.cancelled = true;
-        this.removeCookieSubscription(managed);
-        this.executionHost.detach(managed.view);
-        if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
-        if (this.background?.host === 'background') this.attachBackground(this.background);
-      }
+      return this.readDouyinReceipt(lookup, Date.now() + waitMs);
     }, false);
+  }
+
+  private async readDouyinReceipt(lookup: DouyinWorkLookup, deadline: number, captureReceipt?: (managed: ManagedView) => Promise<void>) {
+    if (deadline <= Date.now()) return;
+    const managed = await this.createView('douyin', 'background');
+    const contents = managed.view.webContents;
+    this.attachBackground(managed);
+    const timeout = setTimeout(() => {
+      if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+    }, Math.max(0, deadline - Date.now()) + 2_000);
+    try {
+      await this.executionHost.prepare(contents);
+      const work = await recheckDouyinWork(contents, PLATFORM_URLS.douyin, lookup, deadline);
+      if (work && captureReceipt) await captureReceipt(managed);
+      return work;
+    } finally {
+      clearTimeout(timeout);
+      managed.cancelled = true;
+      this.removeCookieSubscription(managed);
+      this.executionHost.detach(managed.view);
+      if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+      if (this.background?.host === 'background') this.attachBackground(this.background);
+    }
   }
 
   async inspect(platform: Platform): Promise<PlatformStatus & { textStart: string; controls: unknown[]; editables: unknown[]; buttons: unknown[]; dialogs: unknown[]; storageEntryCount: number; attentionRequired: AttentionRequired | null }> {
@@ -857,10 +870,12 @@ export class PlatformSessions {
     });
   }
 
-  private async openBackground(platform: Platform): Promise<ManagedView> {
-    if (this.background && this.background.platform !== platform) await this.closeBackground();
+  private async openBackground(platform: Platform, freshEditor = false): Promise<ManagedView> {
+    if (this.background && (freshEditor || this.background.platform !== platform)) await this.closeBackground();
     if (!this.background) {
-      const interactive = this.views.get(platform);
+      // A failed Douyin task can leave an editor that blocks navigation away.
+      // Start each fill in a new view in the same project session.
+      const interactive = freshEditor ? undefined : this.views.get(platform);
       if (interactive) {
         if (this.activePlatform === platform) {
           this.window.contentView.removeChildView(interactive.view);
@@ -872,26 +887,19 @@ export class PlatformSessions {
       } else {
         this.background = await this.createView(platform, 'background');
         this.attachBackground(this.background);
-        await this.loadUrl(this.background, PLATFORM_URLS[platform]);
+        if (!freshEditor) await this.loadUrl(this.background, PLATFORM_URLS[platform]);
       }
-      await this.executionHost.prepare(this.background.view.webContents);
-    } else {
+    } else if (this.activeManagedView() !== this.background) {
       this.attachBackground(this.background);
-      await this.executionHost.prepare(this.background.view.webContents);
     }
+    await this.executionHost.prepare(this.background.view.webContents);
     this.executingPlatform = platform;
     return this.background;
   }
 
   private attachInteractive(managed: ManagedView): void {
-    if (this.activePlatform) {
-      const active = this.views.get(this.activePlatform);
-      if (active && active !== managed) {
-        active.lastUsedAt = Date.now();
-        active.view.webContents.setBackgroundThrottling(true);
-        this.window.contentView.removeChildView(active.view);
-      }
-    }
+    const active = this.activeManagedView();
+    if (active && active !== managed) this.detachInteractive(active);
     this.window.contentView.addChildView(managed.view);
     managed.host = 'interactive';
     managed.lastUsedAt = Date.now();
@@ -901,15 +909,21 @@ export class PlatformSessions {
     this.activePlatform = managed.platform;
   }
 
+  private detachInteractive(managed: ManagedView): void {
+    managed.lastUsedAt = Date.now();
+    this.window.contentView.removeChildView(managed.view);
+    if (managed === this.background) {
+      this.attachBackground(managed);
+    } else {
+      managed.view.setVisible(false);
+      managed.view.webContents.setBackgroundThrottling(true);
+    }
+  }
+
   private showRunningPlatform(managed: ManagedView): void {
-    if (managed.host === 'interactive' && this.activePlatform === managed.platform) return;
+    if (this.activeManagedView() === managed) return;
     this.executionHost.detach(managed.view);
-    this.window.contentView.addChildView(managed.view);
-    managed.host = 'interactive';
-    managed.view.webContents.setBackgroundThrottling(false);
-    managed.view.setVisible(!this.uiOverlayOpen);
-    this.resizeInteractiveView(managed);
-    this.activePlatform = managed.platform;
+    this.attachInteractive(managed);
   }
 
   private attachBackground(managed: ManagedView): void {
@@ -941,15 +955,21 @@ export class PlatformSessions {
     if (managed.platform === 'netease') await this.captureRendererStorage(managed.view.webContents);
     this.removeCookieSubscription(managed);
     this.executionHost.detach(managed.view);
-    if (managed.host === 'interactive' && this.activePlatform === managed.platform) {
+    const wasActive = this.activeManagedView() === managed;
+    if (wasActive) {
       this.window.contentView.removeChildView(managed.view);
       this.activePlatform = null;
     }
     this.background = null;
     this.executingPlatform = null;
-    await managed.partition.flushStorageData();
-    if (this.projectId) await snapshotPlatformCookies(managed.partition, this.projectId, managed.platform).catch(() => undefined);
-    if (!managed.view.webContents.isDestroyed()) managed.view.webContents.close({ waitForBeforeUnload: false });
+    const previous = wasActive && managed.platform === 'douyin' ? this.views.get('douyin') : undefined;
+    if (previous) this.attachInteractive(previous);
+    try {
+      await managed.partition.flushStorageData();
+      if (this.projectId) await snapshotPlatformCookies(managed.partition, this.projectId, managed.platform).catch(() => undefined);
+    } finally {
+      if (!managed.view.webContents.isDestroyed()) managed.view.webContents.close({ waitForBeforeUnload: false });
+    }
   }
 
   private async resetPlatformViewForFreshDraft(platform: Platform): Promise<void> {
@@ -1032,7 +1052,7 @@ export class PlatformSessions {
   private closeInteractiveView(managed: ManagedView): void {
     managed.cancelled = true;
     this.removeCookieSubscription(managed);
-    if (this.activePlatform === managed.platform) {
+    if (this.activeManagedView() === managed) {
       this.window.contentView.removeChildView(managed.view);
       this.activePlatform = null;
     }
@@ -1180,7 +1200,7 @@ export class PlatformSessions {
     const background = this.background?.platform === platform;
     const created = Boolean(interactive || background);
     const attached = this.activePlatform === platform;
-    const managed = this.executingPlatform === platform && background
+    const managed = background && (this.executingPlatform === platform || this.activeManagedView() === this.background)
       ? this.background
       : interactive || (background ? this.background : undefined);
     return {
@@ -1202,13 +1222,13 @@ export class PlatformSessions {
     if (managed.cancelled || (managed.pageHealth.state === health.state && managed.pageHealth.message === health.message)) return;
     managed.pageHealth = health;
     if (health.state === 'error') diagnosticError(`[${managed.platform}] ${health.message}`);
-    if (managed.host === 'interactive' && this.activePlatform === managed.platform && !this.window.isDestroyed()) {
+    if (this.activeManagedView() === managed && !this.window.isDestroyed()) {
       this.onBusyChanged(this.isBusy());
     }
   }
 
   private checkPageHealth(managed: ManagedView): void {
-    if (managed.cancelled || managed.host !== 'interactive' || this.activePlatform !== managed.platform
+    if (managed.cancelled || this.activeManagedView() !== managed
       || this.isBusy() || managed.view.webContents.isDestroyed() || managed.pageHealth.state === 'error') return;
     const elapsed = Date.now() - managed.navigationStartedAt;
     if ((managed.pageHealth.state === 'loading' || (managed.pageHealth.state === 'slow'
@@ -1264,7 +1284,7 @@ export class PlatformSessions {
   private restoreManagedView(managed: ManagedView): void {
     if (managed.cancelled || managed.view.webContents?.isDestroyed()) return;
     if (managed.host === 'background' && this.background === managed) this.executionHost.restore(managed.view);
-    if (managed.host === 'interactive' && this.activePlatform === managed.platform) {
+    if (this.activeManagedView() === managed) {
       managed.view.setVisible(!this.uiOverlayOpen);
       this.resizeInteractiveView(managed);
     }

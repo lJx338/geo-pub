@@ -1,7 +1,10 @@
 // Serialized into the platform renderer. Keep DOM queries scoped to the current editor.
+export type DouyinPublishBlock = 'editor' | 'title' | 'body' | 'images' | 'cover' | 'declaration' | 'music'
+  | 'dialog' | 'notice' | 'platform_error' | 'button_missing' | 'button_disabled' | 'button_ambiguous';
+
 export interface DouyinPageInput {
   origin: string;
-  action: 'tab' | 'startArticle' | 'state' | 'write' | 'file' | 'openCover' | 'addPhoto' | 'confirmCover' | 'declaration' | 'selectAI' | 'confirmAI'
+  action: 'tab' | 'startArticle' | 'state' | 'write' | 'file' | 'openCover' | 'addPhoto' | 'confirmCover' | 'coverState' | 'declaration' | 'selectAI' | 'confirmAI'
   | 'openMusic' | 'searchMusic' | 'searchLocation' | 'options' | 'choose' | 'dismiss' | 'publish' | 'confirmPublish';
   type?: 'article' | 'image_text';
   title?: string;
@@ -15,22 +18,25 @@ export interface DouyinPageInput {
 
 export function douyinPage(input: DouyinPageInput) {
   const state = {
-    ok: false, reason: '', title: '', text: '', pictures: [] as string[], bodyImages: 0, cover: '',
-    options: [] as string[], applied: '', declaration: '', notice: '', confirmation: false, error: ''
+    ok: false, reason: '', title: '', text: '', pictures: [] as string[], pictureSlots: 0, bodyImages: 0, cover: '',
+    options: [] as string[], applied: '', declaration: '', notice: '', confirmation: false, error: '',
+    coverEditing: false, publishBlock: undefined as DouyinPublishBlock | undefined,
   };
   if (location.origin !== input.origin) return { ...state, reason: 'origin' };
   const all = (root: ParentNode, selector: string) => Array.from(root.querySelectorAll<HTMLElement>(selector));
   const visible = (e: HTMLElement) => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0 && getComputedStyle(e).visibility !== 'hidden';
   const text = (e?: HTMLElement | null) => (e?.innerText || '').trim();
+  const normalize = (value: string) => value.replace(/[\u200b\ufeff]/g, '').replace(/\s+/g, ' ').trim();
   const exact = (root: ParentNode, labels: string[], selector = 'button,[role=button],label,a,span,div,p,li') =>
     all(root, selector).filter(e => visible(e) && labels.includes(text(e))).sort((a, b) => a.contains(b) ? 1 : b.contains(a) ? -1 : 0)[0];
+  const disabled = (e: HTMLElement) => !!e.closest(':disabled,[aria-disabled=true],[inert]');
   const click = (e?: HTMLElement | null) => {
-    if (!e || !visible(e) || e.closest(':disabled,[aria-disabled=true]')) return false;
+    if (!e || !visible(e) || disabled(e)) return false;
     e.click();
     return true;
   };
   const main = document.querySelector('main,[role=main]') || document.body;
-  const overlays = all(document, '[role=dialog], [class*="modal-content" i], [class*="modalContent"], [class*="drawer-content" i],.semi-sidesheet-content,[class*="modalContainer-"]').filter(visible);
+  const overlays = all(document, 'dialog[open],[role=dialog],[aria-modal=true],[class*="modal-content" i],[class*="modalContent"],[class*="drawer-content" i],.semi-sidesheet-content,[class*="modalContainer-"]').filter(visible);
   const dialog = overlays.at(-1);
   const button = (root: ParentNode, labels: string[]) => exact(root, labels, 'button,[role=button]');
   const pageText = text(document.body);
@@ -50,6 +56,23 @@ export function douyinPage(input: DouyinPageInput) {
   const editors = fields.filter(e => e !== title && e.matches('textarea,[contenteditable=true]') && !e.closest('[role=dialog]'));
   const body = editors.find(e => /正文|作品描述|内容|描述/.test(hint(e))) || (editors.length === 1 ? editors[0] : undefined);
   const value = (e?: HTMLElement) => e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement ? e.value : text(e);
+  const coverDialog = () => {
+    const completion = ['确定', '完成', '保存'];
+    const matchingOverlay = overlays.filter(e => /封面|裁剪/.test(text(e)) && button(e, completion)).at(-1);
+    if (matchingOverlay) return matchingOverlay;
+    // The article cropper can be portalled without a dialog role or modal class.
+    const headings = all(document.body, 'h1,h2,h3,[role=heading],div,span')
+      .filter(e => e.childElementCount === 0 && ['编辑封面', '裁剪封面', '调整封面'].includes(text(e)) && visible(e));
+    for (const heading of headings.reverse()) {
+      for (let panel = heading.parentElement; panel && panel !== document.body; panel = panel.parentElement) {
+        if ((title && panel.contains(title)) || (body && panel.contains(body))) break;
+        if (button(panel, completion) && (button(panel, ['替换封面', '+ 替换封面']) || panel.querySelector('canvas'))) return panel;
+      }
+    }
+    return undefined;
+  };
+  const coverEditor = ['confirmCover', 'coverState', 'publish'].includes(input.action) ? coverDialog() : undefined;
+  state.coverEditing = !!coverEditor;
   const write = (e: HTMLElement, v: string, html?: string) => {
     e.focus();
     if (e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement) {
@@ -78,7 +101,7 @@ export function douyinPage(input: DouyinPageInput) {
     asset.searchParams.delete('x-orig-sign');
     return asset.href;
   };
-  const images = (root: HTMLElement | null) => root ? all(root, 'img,[style*="background-image"]').filter(visible).map(imageSource).filter(Boolean) : [];
+  const visibleImages = (root: HTMLElement | null) => root ? all(root, 'img,[style*="background-image"]').filter(visible) : [];
   const gallery = region(['编辑图片', '图片列表'], 'img,[style*="background-image"]') || main.querySelector<HTMLElement>('[class*="image-list" i],[class*="imageList"],[class*="photo-list" i]');
   const coverLabel = exact(main, ['封面设置', '文章封面', '封面']);
   const cover = coverLabel?.closest<HTMLElement>('[class*="new-layout-"]') || region(['封面设置', '文章封面', '封面'], 'input[type=file],img,[style*="background-image"],button,[class*="cover" i]');
@@ -90,9 +113,10 @@ export function douyinPage(input: DouyinPageInput) {
   state.text = value(body);
   state.bodyImages = body ? all(body, 'img').filter(e => imageSource(e)).length : 0;
   const galleryItems = gallery ? all(gallery, '[class^="img-"] > img').filter(visible) : [];
-  state.pictures = galleryItems.length ? galleryItems.map(imageSource).filter(Boolean)
-    : images(gallery).filter(src => !src.startsWith('data:image/svg+xml'));
-  state.cover = images(cover)[0] || '';
+  const thumbnails = galleryItems.length ? galleryItems : visibleImages(gallery);
+  state.pictureSlots = thumbnails.length;
+  state.pictures = thumbnails.map(imageSource).filter(src => src && (galleryItems.length || !src.startsWith('data:image/svg+xml')));
+  state.cover = visibleImages(cover).map(imageSource).find(Boolean) || '';
   const declarationLabel = exact(main, ['自主声明', '作品声明', '内容声明']);
   const declaration = declarationLabel?.closest<HTMLElement>('[class*="wrapper-"][class]') || declarationLabel?.parentElement;
   state.declaration = text(declaration);
@@ -112,7 +136,7 @@ export function douyinPage(input: DouyinPageInput) {
   state.confirmation = !!(dialog && button(dialog, ['确认发布', '确定发布', '确认提交']));
   if (input.action === 'tab') {
     const label = input.type === 'image_text' ? '发布图文' : '发布文章';
-    const tab = exact(main, [label], '[role=tab],button,a,span,div,li');
+    const tab = exact(main, [label], '[role=tab],button,a,span,div,li') || exact(document.body, [label], '[role=tab],button,a');
     state.ok = click(tab);
   } else if (input.action === 'startArticle') {
     state.ok = click(button(main, ['我要发文']));
@@ -132,7 +156,7 @@ export function douyinPage(input: DouyinPageInput) {
   } else if (input.action === 'openCover') {
     state.ok = !!cover && click(exact(cover, ['点击上传封面图', '添加封面', '上传封面', '编辑封面', '选择封面', '上传图片']) || cover.querySelector('button'));
   } else if (input.action === 'confirmCover') {
-    state.ok = !!dialog && /封面|裁剪/.test(text(dialog)) && click(button(dialog, ['确定', '完成', '保存']));
+    state.ok = !!coverEditor && click(button(coverEditor, ['确定', '完成', '保存']));
   } else if (input.action === 'declaration') {
     state.ok = click(declaration?.querySelector<HTMLElement>('[class*="selectBox"],button,[role=button]') || declaration?.lastElementChild as HTMLElement);
   } else if (input.action === 'selectAI' || input.action === 'confirmAI') {
@@ -173,10 +197,30 @@ export function douyinPage(input: DouyinPageInput) {
     }
   } else if (input.action === 'publish') {
     const verified = input.verified;
-    state.ok = !!verified && state.text === verified.text && state.cover === verified.cover && state.bodyImages === verified.bodyImages
-      && state.declaration === verified.declaration && JSON.stringify(state.pictures) === JSON.stringify(verified.pictures)
-      && !!verified.musicSelection && state.applied === verified.musicSelection
-      && !state.error && !state.notice && !dialog && !!title && !!body && value(title) === input.title && click(button(main, ['发布', '立即发布', '提交发布']));
+    const blocked = (publishBlock: DouyinPublishBlock) => ({ ...state, publishBlock });
+    if (state.notice) return blocked('notice');
+    if (state.error) return blocked('platform_error');
+    if (dialog || coverEditor) return blocked('dialog');
+    if (!verified || !title || !body) return blocked('editor');
+    if (state.title !== input.title) return blocked('title');
+    if (normalize(state.text) !== normalize(verified.text)) return blocked('body');
+    if (state.bodyImages !== verified.bodyImages
+      || (input.type === 'image_text' && JSON.stringify(state.pictures) !== JSON.stringify(verified.pictures))) return blocked('images');
+    if (state.cover !== verified.cover) return blocked('cover');
+    if (normalize(state.declaration) !== normalize(verified.declaration)) return blocked('declaration');
+    if (!verified.musicSelection || normalize(state.applied) !== normalize(verified.musicSelection)) return blocked('music');
+
+    const publishingLabels = ['发布', '立即发布', '提交发布'];
+    // A floating publish toolbar may be outside main. Search the current page
+    // after verifying the editor, and act only on a unique enabled control.
+    const controls = all(document.body, 'button,[role=button]')
+      .filter(element => visible(element) && !body.contains(element) && !element.closest('nav,[role=navigation],[aria-hidden=true]')
+        && publishingLabels.includes(normalize(text(element) || element.getAttribute('aria-label') || '')));
+    const candidates = controls.filter(element => !controls.some(child => child !== element && element.contains(child)));
+    if (!candidates.length) return blocked('button_missing');
+    if (candidates.length > 1) return blocked('button_ambiguous');
+    state.ok = click(candidates[0]);
+    if (!state.ok) return blocked('button_disabled');
   } else if (input.action === 'confirmPublish') {
     state.ok = !!dialog && click(button(dialog, ['确认发布', '确定发布', '确认提交']));
   } else state.ok = !!title && !!body;

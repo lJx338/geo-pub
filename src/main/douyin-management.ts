@@ -2,6 +2,8 @@ import type { WebContents } from 'electron';
 import type { DouyinContentType } from '../shared/platform-settings.js';
 
 export const douyinManagementPath = '/creator-micro/content/manage';
+const managementRefreshMs = 8_000;
+const submittedStatusWaitMs = 2_500;
 
 export interface DouyinWorkLookup {
   title: string;
@@ -87,17 +89,29 @@ export async function readDouyinWork(contents: WebContents, entry: string, looku
 export async function waitForDouyinWork(
   contents: WebContents, entry: string, lookup: DouyinWorkLookup, deadline: number, openManagement = false,
 ): Promise<DouyinWorkReceipt | undefined> {
-  const managementUrl = new URL(douyinManagementPath, entry).href;
+  const managementUrl = new URL(douyinManagementPath, entry);
   let navigationError: unknown;
-  if (openManagement) void contents.loadURL(managementUrl).catch(error => { navigationError = error; });
+  if (openManagement) void contents.loadURL(managementUrl.href).catch(error => { navigationError = error; });
+  let refreshAt = Date.now() + managementRefreshMs;
   let previous: DouyinWorkReceipt | undefined;
+  let submittedSince = 0;
   let filterOpened = false;
   let publishedSelected = false;
   let publishedSince = 0;
   while (!contents.isDestroyed() && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 250));
-    if (!contents.getURL().startsWith(managementUrl)) {
+    if (contents.isDestroyed()) break;
+    const current = new URL(contents.getURL() || 'about:blank');
+    const inManagement = current.origin === managementUrl.origin && current.pathname === douyinManagementPath;
+    if (!inManagement) {
       if (navigationError && !String(navigationError).includes('ERR_ABORTED')) throw navigationError;
+      continue;
+    }
+    // Work lists can remain stale when opened immediately after a submission.
+    // Refresh the separate management page until a matching row is visible.
+    if (openManagement && !previous && Date.now() >= refreshAt && !contents.isLoadingMainFrame()) {
+      contents.reloadIgnoringCache();
+      refreshAt = Date.now() + managementRefreshMs;
       continue;
     }
     const action = !previous || publishedSelected || publishedSince ? 'read' : filterOpened ? 'select_published' : 'open_filter';
@@ -106,17 +120,21 @@ export async function waitForDouyinWork(
     if (result.receipts.length > 1) return;
     const receipt = result.receipts[0];
     if (!filterOpened && receipt?.state === 'in_review') return receipt;
-    if (!filterOpened && receipt?.state === 'submitted') previous = receipt;
+    if (!filterOpened && receipt?.state === 'submitted') {
+      previous = receipt;
+      submittedSince ||= Date.now();
+    }
     if (result.selecting && action === 'open_filter') filterOpened = true;
     if (result.selecting && action === 'select_published') publishedSelected = true;
     if (result.publishedFilter) {
       publishedSince ||= Date.now();
       if (Date.now() - publishedSince >= 750 && receipt?.state === 'published') return receipt;
     }
+    if (previous && Date.now() - submittedSince >= submittedStatusWaitMs) return previous;
   }
   return previous;
 }
 
-export function recheckDouyinWork(contents: WebContents, entry: string, lookup: DouyinWorkLookup): Promise<DouyinWorkReceipt | undefined> {
-  return waitForDouyinWork(contents, entry, lookup, Date.now() + 22_000, true);
+export function recheckDouyinWork(contents: WebContents, entry: string, lookup: DouyinWorkLookup, deadline = Date.now() + 22_000): Promise<DouyinWorkReceipt | undefined> {
+  return waitForDouyinWork(contents, entry, lookup, deadline, true);
 }

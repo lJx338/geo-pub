@@ -4,8 +4,16 @@
 <script>
 const mode = new URLSearchParams(location.search).get('scenario');
 const editor = document.querySelector('#editor');
+function protectDraft(event) {
+  event.preventDefault();
+  event.returnValue = '';
+}
 function showEditor(photo) {
   if (mode === 'forbidden') { editor.textContent = '无文章发布权限'; return; }
+  if (mode === 'retry-dirty' && !document.cookie.split('; ').includes('fixture-auth=1')) {
+    editor.textContent = '请先登录';
+    return;
+  }
   editor.innerHTML = '<input placeholder="标题"><div contenteditable="true" data-placeholder="正文"></div>'
     + '<section><span>封面设置</span><div id="cover">' + (photo ? '' : '<input type="file" accept="image/png">') + '</div></section>'
     + (photo ? '<section><span>编辑图片</span><div id="gallery"></div><input type="file" accept="image/png"></section>' : '')
@@ -18,6 +26,16 @@ function showEditor(photo) {
     const img = new Image(); img.src = URL.createObjectURL(event.target.files[0]);
     const cover = document.querySelector('#cover');
     const gallery = document.querySelector('#gallery');
+    if (!photo && mode === 'cover-portal') {
+      const cropper = document.createElement('section');
+      cropper.innerHTML = '<h2>编辑封面</h2><button>替换封面</button><button id="apply-cover">完成</button>';
+      cropper.querySelector('#apply-cover').onclick = () => {
+        cover.append(img);
+        cropper.remove();
+      };
+      document.body.append(cropper);
+      return;
+    }
     const signedSource = (image, path, signature) => Object.defineProperty(image, 'currentSrc', {
       get: () => 'https://p0-creator-media-private.douyin.com/' + path
         + '?policy=fixture&x-orig-expires=' + signature + '&x-orig-sign=' + signature,
@@ -30,6 +48,12 @@ function showEditor(photo) {
       const thumbnail = img.cloneNode();
       if (mode === 'signed') signedSource(thumbnail, 'photo-1', 'cover');
       cover.append(thumbnail);
+    }
+    if (mode === 'retry-dirty' && photo && !localStorage.getItem('fixture-upload-rejected')) {
+      localStorage.setItem('fixture-upload-rejected', '1');
+      window.addEventListener('beforeunload', protectDraft);
+      history.replaceState(null, '', '/creator-micro/content/post/image');
+      editor.insertAdjacentHTML('beforeend', '<span role="alert">图片上传失败</span>');
     }
   };
   document.querySelector('#declaration').onclick = () => {
@@ -60,8 +84,23 @@ function showEditor(photo) {
   editor.querySelector('[placeholder="位置"]').oninput = () => {
     document.querySelector('#poi').innerHTML='<div role="option">同名公司<br>甲市</div><div role="option">同名公司<br>乙市</div>';
   };
-  document.querySelector('#submit').onclick = () => {
+  const submit = document.querySelector('#submit');
+  submit.onclick = () => {
     window.submissions = (window.submissions || 0) + 1;
+    if (mode === 'retry-dirty') {
+      localStorage.setItem('fixture-submissions', String(Number(localStorage.getItem('fixture-submissions')) + 1));
+      if (localStorage.getItem('fixture-delay-receipt')) {
+        const now = new Date();
+        const date = now.getFullYear() + '年' + (now.getMonth() + 1) + '月' + now.getDate() + '日 ' + now.toTimeString().slice(0, 5);
+        const title = editor.querySelector('input').value;
+        localStorage.removeItem('fixture-delay-receipt');
+        localStorage.setItem('fixture-delayed-work', JSON.stringify({
+          title, date, format: photo ? '图文' : '文章', review: true, availableAt: Date.now() + 18_000,
+        }));
+        location.href = '/creator-micro/content/manage?enter_from=publish';
+        return;
+      }
+    }
     if (['redirect', 'redirect-review', 'success-toast'].includes(mode)) {
       const now = new Date();
       const date = now.getFullYear() + '年' + (now.getMonth() + 1) + '月' + now.getDate() + '日 ' + now.toTimeString().slice(0, 5);
@@ -74,11 +113,21 @@ function showEditor(photo) {
     }
     if (mode !== 'lost') editor.innerHTML = '<div role="status">已提交审核</div>';
   };
+  if (mode === 'publish-portal') {
+    submit.style.cssText = 'position:fixed;bottom:12px;right:12px;width:120px;height:32px';
+    document.body.append(submit);
+  }
 }
 document.querySelector('#photos').onclick=()=>showEditor(true);
 document.querySelector('#article').onclick=()=>showEditor(false);
+if (mode === 'entry-retry' && !sessionStorage.getItem('fixture-entry-opened')) {
+  sessionStorage.setItem('fixture-entry-opened', '1');
+  document.querySelector('main').textContent = '加载中';
+}
 if (location.pathname === '/creator-micro/content/manage') {
-  const work = JSON.parse(sessionStorage.getItem('fixture-work') || '{}');
+  const delayed = JSON.parse(localStorage.getItem('fixture-delayed-work') || 'null');
+  const work = delayed && !location.search && Date.now() >= delayed.availableAt
+    ? delayed : JSON.parse(sessionStorage.getItem('fixture-work') || '{}');
   document.querySelector('main').innerHTML = '<div role="combobox">审核状态</div>'
     + '<section><button aria-label="预览作品"><img alt="' + work.format + '"></button>'
     + '<div><button>' + work.title + (work.format === '图文' ? '。正文' : '') + '</button><span>' + work.date + '</span>'
