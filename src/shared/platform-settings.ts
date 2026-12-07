@@ -72,6 +72,7 @@ export type PublishingDefaults = z.infer<typeof publishingDefaultsSchema>;
 export const platformOptionsSchema = z.object({
   douyin: z.object({
     contentType: douyinContentTypeSchema,
+    musicMode: z.enum(['auto', 'manual']).optional(),
     musicQuery: z.string().trim().max(80).optional(),
     aiGenerated: z.boolean().default(true),
   }).strict().optional(),
@@ -93,7 +94,10 @@ export function resolveDouyinDistributionOptions(
   if (override) return override;
   const contentType = defaults?.contentType ?? stored?.contentType;
   if (!contentType) return undefined;
-  return { aiGenerated: true, ...stored, contentType };
+  return {
+    contentType, aiGenerated: stored?.aiGenerated ?? true,
+    ...(stored?.musicMode === 'manual' ? { musicMode: 'manual', musicQuery: stored.musicQuery } : {}),
+  };
 }
 
 export function resolveBaijiaSettings(

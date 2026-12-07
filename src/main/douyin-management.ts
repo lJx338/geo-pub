@@ -8,6 +8,7 @@ const submittedStatusWaitMs = 2_500;
 export interface DouyinWorkLookup {
   title: string;
   contentType: DouyinContentType;
+  topics?: readonly string[];
   from: number;
   to: number;
 }
@@ -49,6 +50,7 @@ export function douyinManagementPage(origin: string, path: string, lookup: Douyi
   const previews = elements(document, previewSelector).filter(element => label(element) === '预览作品');
   const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
   const title = normalize(lookup.title);
+  const articleTitleWithTopics = lookup.topics?.length ? normalize([lookup.title, ...lookup.topics.map(topic => '#' + topic)].join(' ')) : undefined;
   const format = lookup.contentType === 'article' ? '文章' : '图文';
   const receipts: DouyinWorkReceipt[] = [];
   for (const preview of previews) {
@@ -64,7 +66,8 @@ export function douyinManagementPage(origin: string, path: string, lookup: Douyi
       if (time >= lookup.to || time + precision <= lookup.from) break;
       const matchesTitle = elements(row, 'button,[role=button],a,[title],[class*="title" i]').some(element => {
         const value = normalize(text(element) || label(element));
-        return value === title || (lookup.contentType === 'image_text' && value.startsWith(title + '。'));
+        return value === title || (lookup.contentType === 'article' && value === articleTitleWithTopics)
+          || (lookup.contentType === 'image_text' && value.startsWith(title + '。'));
       });
       const matchesFormat = elements(row, 'img,[aria-label],[title],span').some(element =>
         [element.getAttribute('alt'), element.getAttribute('aria-label'), element.getAttribute('title'), text(element)].includes(format));

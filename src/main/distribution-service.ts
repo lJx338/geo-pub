@@ -265,6 +265,12 @@ export class DistributionService {
     });
     const titleMatches = articles.filter((item) => item.title === document.title);
     const article = hashMatches.length === 1 ? hashMatches[0] : rawInput.platform !== 'douyin' && titleMatches.length === 1 ? titleMatches[0] : undefined;
+    const savedMusic = (article?.payload.platformOptions as PlatformOptions | undefined)?.douyin?.musicQuery;
+    if (rawInput.platform === 'douyin' && options.douyin?.musicQuery && !options.douyin.musicMode
+      && options.douyin.musicQuery === savedMusic) {
+      // Older WorkBuddy packages saved a generated song and passed it back as a default.
+      options.douyin = { ...options.douyin, musicMode: 'auto' };
+    }
     const taskId = crypto.randomUUID();
     const startedAt = new Date().toISOString();
     let record = await this.startRecord(rawInput.projectId, {
@@ -351,7 +357,10 @@ export class DistributionService {
       .map(item => Date.parse(String(item.payload.startedAt ?? item.createdAt))).filter(time => time > from));
     const to = Math.min(latest, Math.floor(nextAttempt / 60_000) * 60_000);
     if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return { record, matched: false };
-    const work = await lookup({ title: record.title, contentType, from, to });
+    const topics = Array.isArray(evidence?.topicsApplied)
+      ? evidence.topicsApplied.filter((topic): topic is string => typeof topic === 'string' && !!topic.trim())
+      : undefined;
+    const work = await lookup({ title: record.title, contentType, from, to, ...(topics?.length ? { topics } : {}) });
     if (!work) return { record, matched: false };
     if (work.state === previousWork?.state || (work.state === 'submitted' && record.status === 'success')) return { record, matched: true };
     this.executor.ensureProject(projectId);

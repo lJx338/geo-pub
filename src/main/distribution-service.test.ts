@@ -48,11 +48,30 @@ describe('desktop distribution service', () => {
     const second = await service.run({ ...input, platformOptions: { douyin: override } });
     const third = await service.run(input);
     expect([first, second, third].map(result => result.records[0]?.payload.contentType)).toEqual(['image_text', 'article', 'image_text']);
-    const expectedDefault = { ...savedOptions, contentType: 'image_text' };
+    const expectedDefault = { contentType: 'image_text', aiGenerated: false };
     expect(fillOptions).toEqual([expectedDefault, override, expectedDefault]);
     expect((await content.list(projectId, 'article'))[0]?.payload.platformOptions).toEqual({ douyin: savedOptions });
     const legacy = await new DistributionService(content, executor).run(input);
     expect(legacy.records[0]?.payload.contentType).toBe('article');
+  });
+
+  it('rotates music for older saved Douyin packages and honors an explicit manual selection', async () => {
+    const { executor, content } = await setup();
+    const saved = { contentType: 'article', aiGenerated: true, musicQuery: '太清 TaiQing' } as const;
+    await content.save(projectId, { kind: 'article', platform: 'douyin', title: document.title, status: 'ready',
+      payload: { document, platformOptions: { douyin: saved } } });
+    const received: Array<PlatformOptions['douyin']> = [];
+    const service = new DistributionService(content, {
+      ...executor,
+      fillDraft: async (_platform, _document, _coverPath, options) => {
+        received.push(options?.douyin);
+        return { status: 'filled' };
+      },
+    });
+    const input = { projectId, platform: 'douyin', document, coverPath: '/tmp/cover.png', mode: 'fill' } as const;
+    await service.runDirect({ ...input, platformOptions: { douyin: saved } });
+    await service.runDirect({ ...input, platformOptions: { douyin: { ...saved, musicMode: 'manual' } } });
+    expect(received).toEqual([{ ...saved, musicMode: 'auto' }, { ...saved, musicMode: 'manual' }]);
   });
 
   it('shares Douyin submission history between CLI and desktop, per format and revision', async () => {

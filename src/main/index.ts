@@ -140,8 +140,17 @@ async function runDesktop(): Promise<void> {
   }, wechat, (projectId) => {
     const project = projects.get(projectId);
     return {
-      companyName: project?.companyName || '', serviceArea: project?.serviceArea || '', industry: project?.industry || '',
+      companyName: project?.companyName || '', serviceArea: project?.serviceArea || '',
       materialPath: async (id) => String((await content.imageMaterial(projectId, id)).payload.sourcePath),
+      recentMusic: async () => {
+        const { items } = await content.listPage(projectId, 'distribution', { platform: 'douyin' }, { limit: 60 });
+        return items.flatMap(({ status, payload }) => {
+          const evidence = payload.evidence as { music?: unknown; primaryClicked?: boolean } | undefined;
+          if (payload.mode !== 'publish' || (status !== 'success' && evidence?.primaryClicked !== true)) return [];
+          const track = evidence?.music;
+          return typeof track === 'string' && track.trim() && !track.startsWith('已跳过') ? [track] : [];
+        }).slice(0, 20);
+      },
     };
   });
   if (projects.current()) await sessions.selectProject(projects.current()!.id);

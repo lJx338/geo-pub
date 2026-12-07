@@ -1,10 +1,15 @@
 // Serialized into the platform renderer. Keep DOM queries scoped to the current editor.
-export type DouyinPublishBlock = 'editor' | 'title' | 'body' | 'images' | 'cover' | 'declaration' | 'music'
+export type DouyinPublishBlock = 'editor' | 'title' | 'body' | 'layout' | 'topics' | 'images' | 'cover' | 'declaration' | 'music'
   | 'dialog' | 'notice' | 'platform_error' | 'button_missing' | 'button_disabled' | 'button_ambiguous';
+
+type ArticleLayout = { headings: number; lists: number; quotes: number };
+
+export type DouyinPhotoTopicLink = { name: string; id: string };
 
 export interface DouyinPageInput {
   origin: string;
   action: 'tab' | 'startArticle' | 'state' | 'write' | 'file' | 'openCover' | 'addPhoto' | 'confirmCover' | 'coverState' | 'declaration' | 'selectAI' | 'confirmAI'
+  | 'focusTopicEnd' | 'openTopics' | 'searchTopic' | 'chooseTopic' | 'commitPhotoTopics' | 'clearPhotoDescription' | 'confirmTopics' | 'closeTopics'
   | 'openMusic' | 'searchMusic' | 'searchLocation' | 'options' | 'choose' | 'dismiss' | 'publish' | 'confirmPublish';
   type?: 'article' | 'image_text';
   title?: string;
@@ -13,12 +18,15 @@ export interface DouyinPageInput {
   query?: string;
   kind?: 'music' | 'location';
   choice?: string;
-  verified?: { text: string; pictures: string[]; cover: string; declaration: string; bodyImages: number; musicSelection: string | null };
+  verified?: { text: string; layout: ArticleLayout; topics: string[]; photoTopicLinks: DouyinPhotoTopicLink[]; pictures: string[]; cover: string; declaration: string; bodyImages: number; musicSelection: string | null };
 }
 
 export function douyinPage(input: DouyinPageInput) {
   const state = {
-    ok: false, reason: '', title: '', text: '', pictures: [] as string[], pictureSlots: 0, bodyImages: 0, cover: '',
+    ok: false, reason: '', title: '', text: '', topics: [] as string[], pendingTopics: [] as string[], topicText: '', topicDialogOpen: false,
+    chosenTopicId: '', photoTopicLinks: [] as DouyinPhotoTopicLink[],
+    pictures: [] as string[], pictureSlots: 0, bodyImages: 0, cover: '',
+    layout: { headings: 0, lists: 0, quotes: 0 },
     options: [] as string[], applied: '', declaration: '', notice: '', confirmation: false, error: '',
     coverEditing: false, publishBlock: undefined as DouyinPublishBlock | undefined,
   };
@@ -56,6 +64,28 @@ export function douyinPage(input: DouyinPageInput) {
   const editors = fields.filter(e => e !== title && e.matches('textarea,[contenteditable=true]') && !e.closest('[role=dialog]'));
   const body = editors.find(e => /正文|作品描述|内容|描述/.test(hint(e))) || (editors.length === 1 ? editors[0] : undefined);
   const value = (e?: HTMLElement) => e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement ? e.value : text(e);
+  const focusDescriptionEnd = (suffix?: string) => {
+    if (!body?.isContentEditable || (suffix && !body.textContent?.replace(/[\s\u200b\ufeff]+$/g, '').endsWith(suffix))) return false;
+    // EditorKit can reset the browser caret to the line start after re-rendering
+    // the hash or query. Put it back in the text node before searching or selecting.
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    let tail: Node = body;
+    let offset = body.childNodes.length;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const end = (node as Text).data.replace(suffix ? /[\s\u200b\ufeff]+$/g : /[\u200b\ufeff]+$/g, '').length;
+      if (end) {
+        tail = node;
+        offset = end;
+      }
+    }
+    const selection = getSelection();
+    if (!selection) return false;
+    if (document.activeElement !== body) body.focus();
+    if (!selection.isCollapsed || selection.anchorNode !== tail || selection.anchorOffset !== offset) {
+      selection.collapse(tail, offset);
+    }
+    return true;
+  };
   const coverDialog = () => {
     const completion = ['确定', '完成', '保存'];
     const matchingOverlay = overlays.filter(e => /封面|裁剪/.test(text(e)) && button(e, completion)).at(-1);
@@ -73,7 +103,7 @@ export function douyinPage(input: DouyinPageInput) {
   };
   const coverEditor = ['confirmCover', 'coverState', 'publish'].includes(input.action) ? coverDialog() : undefined;
   state.coverEditing = !!coverEditor;
-  const write = (e: HTMLElement, v: string, html?: string) => {
+  const write = (e: HTMLElement, v: string, html?: string, paste = false) => {
     e.focus();
     if (e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement) {
       const proto = e instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
@@ -86,7 +116,14 @@ export function douyinPage(input: DouyinPageInput) {
       const selection = getSelection();
       selection?.removeAllRanges();
       selection?.addRange(range);
-      if (!document.execCommand(html ? 'insertHTML' : 'insertText', false, html || v)) return false;
+      if (paste && (html || v)) {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData('text/plain', v);
+        if (html) clipboardData.setData('text/html', html);
+        if (!e.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))) return true;
+      }
+      if (html || v) return document.execCommand(html ? 'insertHTML' : 'insertText', false, html || v);
+      return !text(e) || document.execCommand('delete');
     }
     return true;
   };
@@ -111,6 +148,70 @@ export function douyinPage(input: DouyinPageInput) {
   });
   state.title = value(title);
   state.text = value(body);
+  if (input.type === 'article' && body) {
+    const count = (selector: string) => all(body, selector).filter(e => visible(e) && text(e)).length;
+    state.layout = { headings: count('h1,h2,h3,h4,h5,[role=heading]'), lists: count('ol,ul'), quotes: count('blockquote') };
+  }
+  const topicName = (e: HTMLElement) => normalize(text(e)).replace(/^[#＃]\s*/, '');
+  type TopicAnnotation = { hashtag_id?: string | number; hashtag_name?: string; start: number; end: number; type: number };
+  type TopicFiber = {
+    return?: TopicFiber;
+    memoizedProps?: {
+      data?: { name?: string; cid?: string | number };
+      text?: string;
+      textExtra?: TopicAnnotation[];
+      onChange?: unknown;
+      editor?: { setText?(value: string): void };
+    };
+  };
+  const fiberFor = (element: HTMLElement) => {
+    const key = Object.keys(element).find(key => key.startsWith('__reactFiber$'));
+    return key ? (element as unknown as Record<string, TopicFiber>)[key] : undefined;
+  };
+  const validTopicId = (value: unknown) => {
+    const id = typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+    return /^[1-9]\d*$/.test(id) ? id : '';
+  };
+  const photoTopicOptionId = (option: HTMLElement, name: string) => {
+    const data = fiberFor(option)?.return?.memoizedProps?.data;
+    return data?.name === name ? validTopicId(data.cid) : '';
+  };
+  const serializedPhotoTopics = (editor: HTMLElement): DouyinPhotoTopicLink[] => {
+    // The visible chip appears before the editor updates the description's textExtra.
+    for (let fiber = fiberFor(editor); fiber; fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (typeof props?.onChange !== 'function' || typeof props.text !== 'string' || !Array.isArray(props.textExtra)) continue;
+      const description = props.text;
+      return props.textExtra.flatMap(annotation => {
+        if (annotation?.type !== 1 || typeof annotation.hashtag_name !== 'string') return [];
+        const name = annotation.hashtag_name;
+        const id = validTopicId(annotation.hashtag_id);
+        const { start, end } = annotation;
+        if (!id || !name || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > description.length) return [];
+        const selectedText = description.slice(start, end);
+        return selectedText === '#' + name || selectedText === name ? [{ name, id }] : [];
+      });
+    }
+    return [];
+  };
+  const articleTopics = input.type === 'article' ? main.querySelector<HTMLElement>('[class*="topicSelector-"]') : null;
+  const topicDialog = input.type === 'article'
+    ? all(document, '[class*="topicsModal-"]').find(visible)
+      ?? overlays.find(e => e.querySelector('input[placeholder*="话题"]') && e.querySelector('button[class*="confirmButton-"]'))
+    : undefined;
+  state.topicDialogOpen = !!topicDialog;
+  if (articleTopics) {
+    state.topics = all(articleTopics, '[class*="topicText-"]').filter(visible).map(topicName);
+  }
+  if (topicDialog) {
+    state.pendingTopics = all(topicDialog, '[class*="selectedTopicList-"] [class*="topicText-"]').filter(visible).map(topicName);
+  }
+  if (input.type === 'image_text' && body) {
+    const mentions = all(body, '[data-mention="#"],[data-mention="activity"]').filter(visible);
+    state.topics = mentions.map(topicName);
+    state.topicText = mentions.map(text).join(' ');
+    state.photoTopicLinks = serializedPhotoTopics(body);
+  }
   state.bodyImages = body ? all(body, 'img').filter(e => imageSource(e)).length : 0;
   const galleryItems = gallery ? all(gallery, '[class^="img-"] > img').filter(visible) : [];
   const thumbnails = galleryItems.length ? galleryItems : visibleImages(gallery);
@@ -150,7 +251,63 @@ export function douyinPage(input: DouyinPageInput) {
       state.ok = true;
     }
   } else if (input.action === 'write') {
-    state.ok = !!title && !!body && write(title, input.title!) && write(body, input.text!, input.html);
+    state.ok = !!title && !!body && write(title, input.title!)
+      && write(body, input.text!, input.html, body.matches('.ProseMirror,.editor-kit-container'));
+  } else if (input.action === 'focusTopicEnd') {
+    state.ok = focusDescriptionEnd();
+  } else if (input.action === 'openTopics') {
+    state.ok = input.type === 'article'
+      ? !!articleTopics && click(articleTopics.querySelector<HTMLElement>('[class*="noTopic-"],[class*="modifyButton-"]'))
+      : click(exact(main, ['#添加话题', '# 添加话题'], '[class*="toolbar-button-"],button,[role=button]'));
+  } else if (input.action === 'searchTopic') {
+    if (input.type === 'article') {
+      const search = topicDialog && all(topicDialog, 'input').find(e => visible(e) && hint(e).includes('话题'));
+      state.ok = !!search && write(search, input.query!);
+    } else {
+      state.ok = focusDescriptionEnd('#') && document.execCommand('insertText', false, input.query!);
+    }
+  } else if (input.action === 'chooseTopic') {
+    const article = input.type === 'article';
+    const root = article ? topicDialog
+      : focusDescriptionEnd('#' + input.query) && document.querySelector('.mention-suggest-mount-dom');
+    if (root) {
+      const selector = article ? '[class*="dropdownItem-"]' : '[class*="tag-hash-"]';
+      const label = article ? '[class*="topicName-"]' : '[class*="tag-hash-view-name-"]';
+      const matches = all(root, selector).flatMap(option => {
+        const name = option.querySelector<HTMLElement>(label);
+        if (!visible(option) || !name || topicName(name) !== input.query || option.matches('[class*="disabled-"]')) return [];
+        if (article) return text(option.querySelector('[class*="topicHeat-"]')).includes('创建新话题') ? [] : [{ option, id: '' }];
+        const id = photoTopicOptionId(option, input.query!);
+        return id ? [{ option, id }] : [];
+      });
+      if (matches.length === 1 && click(matches[0]!.option)) {
+        state.ok = true;
+        state.chosenTopicId = matches[0]!.id;
+      }
+    }
+  } else if (input.action === 'commitPhotoTopics') {
+    // A native text edit makes EditorKit emit its latest description and annotations.
+    state.ok = input.type === 'image_text' && focusDescriptionEnd() && document.execCommand('insertText', false, ' ');
+  } else if (input.action === 'clearPhotoDescription') {
+    if (input.type === 'image_text' && body) {
+      for (let fiber = fiberFor(body); fiber; fiber = fiber.return) {
+        const editor = fiber.memoizedProps?.editor;
+        if (typeof editor?.setText !== 'function') continue;
+        editor.setText('');
+        return { ...state, ok: true };
+      }
+      state.ok = write(body, '');
+    }
+  } else if (input.action === 'confirmTopics') {
+    // The native control includes a selected-count prefix before its label.
+    const confirm = topicDialog?.querySelector<HTMLElement>('button[class*="confirmButton-"]');
+    state.ok = !!confirm && text(confirm).endsWith('确认添加') && click(confirm);
+  } else if (input.action === 'closeTopics') {
+    const close = topicDialog?.querySelector('[class*="closeIcon-"],button[aria-label="关闭"]');
+    if (close instanceof SVGElement && close.getClientRects().length) {
+      close.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      state.ok = true;
+    } else if (close instanceof HTMLElement) state.ok = click(close);
   } else if (input.action === 'addPhoto') {
     state.ok = click(button(main, ['继续添加']));
   } else if (input.action === 'openCover') {
@@ -200,10 +357,13 @@ export function douyinPage(input: DouyinPageInput) {
     const blocked = (publishBlock: DouyinPublishBlock) => ({ ...state, publishBlock });
     if (state.notice) return blocked('notice');
     if (state.error) return blocked('platform_error');
-    if (dialog || coverEditor) return blocked('dialog');
+    if (dialog || coverEditor || topicDialog) return blocked('dialog');
     if (!verified || !title || !body) return blocked('editor');
     if (state.title !== input.title) return blocked('title');
+    if (JSON.stringify(state.topics) !== JSON.stringify(verified.topics)
+      || JSON.stringify(state.photoTopicLinks) !== JSON.stringify(verified.photoTopicLinks)) return blocked('topics');
     if (normalize(state.text) !== normalize(verified.text)) return blocked('body');
+    if (JSON.stringify(state.layout) !== JSON.stringify(verified.layout)) return blocked('layout');
     if (state.bodyImages !== verified.bodyImages
       || (input.type === 'image_text' && JSON.stringify(state.pictures) !== JSON.stringify(verified.pictures))) return blocked('images');
     if (state.cover !== verified.cover) return blocked('cover');

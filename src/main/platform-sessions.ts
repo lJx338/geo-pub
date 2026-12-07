@@ -17,7 +17,7 @@ import { setupStealthInjection, setupStealthSession, setupStealthUserAgent } fro
 import { fillToutiaoDraft } from './toutiao-adapter.js';
 import { fillZhihuDraft } from './zhihu-adapter.js';
 import { fillDouyinDraft, publishDouyinDraft, type DouyinContext } from './douyin-adapter.js';
-import { recheckDouyinWork, type DouyinWorkLookup } from './douyin-management.js';
+import { douyinManagementPath, readDouyinWork, recheckDouyinWork, waitForDouyinWork, type DouyinWorkLookup } from './douyin-management.js';
 import { fillLiejuDraft } from './lieju-adapter.js';
 import { normalizeArticleTags, renderArticleDocument, type ArticleDocument } from '../shared/article-document.js';
 import { restorePlatformCookies, restorePlatformRendererStorage, snapshotPlatformCookies, snapshotPlatformRendererStorage, type RendererStorageSnapshot } from './cookie-vault.js';
@@ -569,7 +569,22 @@ export class PlatformSessions {
     return this.runExclusive(async () => {
       this.ensureProject(projectId);
       this.executingPlatform = 'douyin';
-      return this.readDouyinReceipt(lookup, Date.now() + waitMs);
+      const deadline = Date.now() + waitMs;
+      const entry = PLATFORM_URLS.douyin;
+      const active = this.activeManagedView();
+      if (active?.platform === 'douyin') {
+        const contents = active.view.webContents;
+        const current = new URL(contents.getURL() || 'about:blank');
+        if (current.origin === new URL(entry).origin && current.pathname === douyinManagementPath) {
+          const state = await readDouyinWork(contents, entry, lookup).catch(() => undefined);
+          if (state?.receipts.length === 1) {
+            const work = state.receipts[0]!;
+            if (work.state !== 'submitted') return work;
+            return await waitForDouyinWork(contents, entry, lookup, deadline) ?? work;
+          }
+        }
+      }
+      return this.readDouyinReceipt(lookup, deadline);
     }, false);
   }
 

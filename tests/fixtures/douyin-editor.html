@@ -8,6 +8,116 @@ function protectDraft(event) {
   event.preventDefault();
   event.returnValue = '';
 }
+function wireTopics(photo) {
+  const body = editor.querySelector('[contenteditable]');
+  const selector = editor.querySelector('.topicSelector-fixture');
+  const isMissingTopic = name => mode === 'topic-missing' || (mode === 'topic-mixed' && name === '未匹配话题');
+  if (photo) {
+    const suggestions = editor.querySelector('.mention-suggest-mount-dom');
+    const publication = { text: '', textExtra: [], onChange() {} };
+    body.__reactFiber$fixture = { return: { memoizedProps: publication } };
+    const serializeTopics = () => {
+      const description = body.innerText;
+      let end = 0;
+      publication.text = description;
+      publication.textExtra = [...body.querySelectorAll('[data-mention]')].flatMap(mention => {
+        const start = description.indexOf(mention.textContent, end);
+        end = start + mention.textContent.length;
+        if (mode === 'topic-unserialized' && mention.textContent === '#批次追溯') return [];
+        return [{ start, end, type: 1, hashtag_id: mention.dataset.topicId, hashtag_name: mention.textContent.replace(/^#/, '') }];
+      });
+    };
+    let query;
+    editor.querySelector('.toolbar-button-fixture').onclick = () => {
+      query = document.createElement('span');
+      query.textContent = '#';
+      body.append(query);
+      body.focus();
+      getSelection().collapse(body, 0);
+    };
+    body.addEventListener('input', () => {
+      serializeTopics();
+      if (!query?.isConnected) return;
+      if (!query.textContent) {
+        query.remove();
+        suggestions.replaceChildren();
+        return;
+      }
+      const input = query;
+      const name = query.textContent.slice(1);
+      getSelection().collapse(body, 0);
+      setTimeout(() => {
+        if (!input.isConnected || !input.contains(getSelection().anchorNode)) return;
+        suggestions.replaceChildren();
+        for (const [index, match] of [name + '推荐', name].entries()) {
+          const option = document.createElement('div');
+          option.className = 'tag-hash-fixture';
+          option.innerHTML = '# <span class="tag-hash-view-name-fixture"></span> <span class="tag-hash-view-count-fixture">12.5万</span>';
+          option.firstElementChild.textContent = match;
+          const cid = String(100 + [...match].reduce((sum, char) => sum + char.codePointAt(0), 0) + index);
+          const data = isMissingTopic(match) ? { name: match } : { name: match, cid };
+          option.__reactFiber$fixture = { return: { memoizedProps: { data } } };
+          if (match === '深圳体育') option.lastElementChild.textContent = '0';
+          option.onclick = () => {
+            const mention = document.createElement('span');
+            mention.setAttribute('data-mention', match === '水球训练' ? 'activity' : '#');
+            mention.dataset.topicId = cid;
+            mention.textContent = (match === '水球训练' ? '' : '#') + match;
+            input.replaceWith(mention, ' ');
+            suggestions.replaceChildren();
+            setTimeout(serializeTopics, mode === 'topic-delayed' ? 750 : 0);
+          };
+          suggestions.append(option);
+        }
+      }, 250);
+    });
+    return;
+  }
+  const chip = name => {
+    const span = document.createElement('span');
+    span.className = 'topicText-fixture';
+    span.textContent = '#' + name;
+    return span;
+  };
+  selector.querySelector('.noTopic-fixture').onclick = () => {
+    const modal = document.createElement('div');
+    modal.className = 'semi-modal-content';
+    modal.setAttribute('role', 'dialog');
+    modal.innerHTML = '<button class="closeIcon-fixture" aria-label="关闭">关闭</button>'
+      + '<input placeholder="搜索或输入你想添加的话题"><div class="results"></div>'
+      + '<div class="selectedTopicList-fixture"></div><button class="confirmButton-fixture">0/5确认添加</button>';
+    const search = modal.querySelector('input');
+    const results = modal.querySelector('.results');
+    const pending = modal.querySelector('.selectedTopicList-fixture');
+    const confirm = modal.querySelector('.confirmButton-fixture');
+    modal.querySelector('.closeIcon-fixture').onclick = () => modal.remove();
+    search.oninput = () => {
+      const name = search.value;
+      setTimeout(() => {
+        results.replaceChildren();
+        for (const match of [name + '推荐', name]) {
+          const candidate = document.createElement('div');
+          candidate.className = 'dropdownItem-fixture';
+          candidate.innerHTML = '<span class="topicName-fixture"></span> <span class="topicHeat-fixture"></span>';
+          candidate.firstElementChild.textContent = '#' + match;
+          candidate.lastElementChild.textContent = isMissingTopic(name) && match === name ? '创建新话题' : '28万';
+          candidate.onclick = () => {
+            pending.append(chip(match));
+            confirm.textContent = pending.children.length + '/5确认添加';
+            search.value = '';
+            results.replaceChildren();
+          };
+          results.append(candidate);
+        }
+      }, 250);
+    };
+    confirm.onclick = () => {
+      selector.replaceChildren(...pending.children);
+      modal.remove();
+    };
+    document.body.append(modal);
+  };
+}
 function showEditor(photo) {
   if (mode === 'forbidden') { editor.textContent = '无文章发布权限'; return; }
   if (mode === 'retry-dirty' && !document.cookie.split('; ').includes('fixture-auth=1')) {
@@ -15,12 +125,23 @@ function showEditor(photo) {
     return;
   }
   editor.innerHTML = '<input placeholder="标题"><div contenteditable="true" data-placeholder="正文"></div>'
+    + (photo ? '<button class="toolbar-button-fixture">#添加话题</button><div class="mention-suggest-mount-dom"></div>'
+      : '<div class="topicSelector-fixture"><button class="noTopic-fixture"><span>#</span>点击添加话题</button></div>')
     + '<section><span>封面设置</span><div id="cover">' + (photo ? '' : '<input type="file" accept="image/png">') + '</div></section>'
     + (photo ? '<section><span>编辑图片</span><div id="gallery"></div><input type="file" accept="image/png"></section>' : '')
     + '<section><span>自主声明</span><button id="declaration">选择声明</button></section>'
     + '<section class="new-layout-music"><span class="title-content-music">' + (photo ? '配乐' : '选择配乐') + '</span>'
     + '<button id="open-music">选择音乐</button><span id="selected-music"></span></section>'
     + '<section><span>添加标签</span><input placeholder="位置"><div id="poi"></div></section><button id="submit">发布</button>';
+  wireTopics(photo);
+  const body = editor.querySelector('[contenteditable]');
+  body.className = photo ? 'editor-kit-container' : 'ProseMirror';
+  body.addEventListener('paste', event => {
+    event.preventDefault();
+    document.execCommand(photo ? 'insertText' : 'insertHTML', false,
+      event.clipboardData.getData(photo ? 'text/plain' : 'text/html'));
+    window.bodyPasted = true;
+  });
   editor.querySelector('[type=file]').onchange = event => {
     if (mode === 'reject') { editor.insertAdjacentHTML('beforeend','<span role="alert">图片上传失败</span>'); return; }
     const img = new Image(); img.src = URL.createObjectURL(event.target.files[0]);
@@ -72,12 +193,23 @@ function showEditor(photo) {
     dialog.querySelector('[aria-label="关闭"]').onclick = () => dialog.remove();
     dialog.querySelector('input').oninput = event => {
       const tracks = dialog.querySelector('#tracks');
-      if (mode === 'no-music' || !event.target.value.includes('轻音乐')) return;
-      tracks.innerHTML = '<div class="card-wrapper-track"><p>舒缓轻音乐</p><p>测试歌手</p><button>使用</button></div>';
-      tracks.querySelector('button').onclick = () => {
-        editor.querySelector('#selected-music').textContent = '舒缓轻音乐';
-        dialog.remove();
-      };
+      const query = event.target.value;
+      window.musicSearchQuery = query;
+      tracks.replaceChildren();
+      if (mode === 'no-music') return;
+      const names = query.includes('轻音乐') ? ['舒缓轻音乐']
+        : query.includes('制造业图文') ? ['热门背景音乐', '图文卡点快闪节奏（剪辑版）', '自动化产线鼓点'] : [];
+      for (const name of names) {
+        const card = document.createElement('div');
+        card.className = 'card-wrapper-track';
+        card.innerHTML = '<p></p><p>测试歌手</p><button>使用</button>';
+        card.querySelector('p').textContent = name;
+        card.querySelector('button').onclick = () => {
+          editor.querySelector('#selected-music').textContent = name;
+          dialog.remove();
+        };
+        tracks.append(card);
+      }
     };
     document.body.append(dialog);
   };
@@ -106,7 +238,10 @@ function showEditor(photo) {
       const date = now.getFullYear() + '年' + (now.getMonth() + 1) + '月' + now.getDate() + '日 ' + now.toTimeString().slice(0, 5);
       const title = editor.querySelector('input').value;
       const format = photo ? '图文' : '文章';
-      sessionStorage.setItem('fixture-work', JSON.stringify({ title, format, date, review: mode === 'redirect-review' }));
+      const articleTopics = !photo && mode === 'redirect-review'
+        ? [...editor.querySelectorAll('.topicSelector-fixture .topicText-fixture')].map(e => e.innerText)
+        : [];
+      sessionStorage.setItem('fixture-work', JSON.stringify({ title: [title, ...articleTopics].join(' '), format, date, review: mode === 'redirect-review' }));
       if (mode === 'success-toast') editor.innerHTML = '<div role="status">发布成功</div>';
       else location.href = '/creator-micro/content/manage';
       return;

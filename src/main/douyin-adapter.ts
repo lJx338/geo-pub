@@ -6,17 +6,17 @@ import type { WebContents } from 'electron';
 import { normalizeArticleTags, renderArticleDocument, type ArticleDocument } from '../shared/article-document.js';
 import { douyinDescription, douyinPhotoIssue } from '../shared/douyin.js';
 import type { PlatformOptions } from '../shared/platform-settings.js';
-import { douyinPage, type DouyinPageInput, type DouyinPublishBlock } from './douyin-page.js';
+import { douyinPage, type DouyinPageInput, type DouyinPhotoTopicLink, type DouyinPublishBlock } from './douyin-page.js';
 import type { PublishResult } from './publish-adapter.js';
 import { douyinManagementPath, douyinWorkLabels, waitForDouyinWork, type DouyinWorkLookup, type DouyinWorkReceipt } from './douyin-management.js';
 
 export interface DouyinContext {
   companyName: string;
   serviceArea: string;
-  industry: string;
   materialPath(id: string): Promise<string>;
+  recentMusic?(): Promise<string[]>;
 }
-type VerifiedDraft = Pick<ReturnType<typeof douyinPage>, 'text' | 'pictures' | 'cover' | 'declaration' | 'bodyImages'> & {
+type VerifiedDraft = Pick<ReturnType<typeof douyinPage>, 'text' | 'layout' | 'topics' | 'photoTopicLinks' | 'pictures' | 'cover' | 'declaration' | 'bodyImages'> & {
   musicSelection: string | null;
   contentType: Settings['contentType'];
 };
@@ -29,6 +29,8 @@ const douyinPublishBlockMessages: Record<DouyinPublishBlock, string> = {
   editor: '暂未识别到已填充的抖音编辑器',
   title: '点击前核对到抖音编辑器的标题已变更',
   body: '点击前核对到抖音编辑器的正文已变更',
+  layout: '点击前发现抖音文章的小标题、清单或引用排版已变更',
+  topics: '点击前未能复核抖音话题，请检查编辑器中已选的话题',
   images: '点击前未能复核正文配图或图文图片顺序',
   cover: '点击前未能复核已应用的封面',
   declaration: '点击前未能复核已选的内容声明',
@@ -53,13 +55,18 @@ function platformPage(contents: WebContents, entry: string): Page {
   };
 }
 
-async function until<T>(probe: () => Promise<T | undefined>, timeout: number, message: string | (() => string)): Promise<T> {
+async function poll<T>(probe: () => Promise<T | undefined>, timeout: number): Promise<T | undefined> {
   const end = Date.now() + timeout;
   do {
     const value = await probe();
     if (value !== undefined) return value;
     await sleep(200);
   } while (Date.now() < end);
+}
+
+async function until<T>(probe: () => Promise<T | undefined>, timeout: number, message: string | (() => string)): Promise<T> {
+  const value = await poll(probe, timeout);
+  if (value !== undefined) return value;
   throw new Error(typeof message === 'string' ? message : message());
 }
 
@@ -160,22 +167,131 @@ export function selectDouyinOption(kind: 'location' | 'music', options: string[]
 
 type OptionSelection = { name: string; skipped?: never } | { name?: never; skipped: string };
 
-async function setOption(page: Page, kind: 'music' | 'location', query: string, area = ''): Promise<OptionSelection> {
+const manufacturingMusicQuery = '适合发制造业图文，同时有节奏感的卡点音乐';
+const musicTitle = (label: string) => label.split('\n')[0]!.trim();
+
+function selectRhythmMusic(options: string[], recent: readonly string[]) {
+  const song = (label: string) => musicTitle(label).normalize('NFKC')
+    .replace(/\s*\((剪辑版|主题)\)\s*$/u, '').replace(/\s+/g, '').toLowerCase();
+  const used = recent.map(song);
+  const beat = (label: string) => /卡点|踩点|鼓点|快闪/.test(musicTitle(label));
+  const score = (label: string) =>
+    Number(beat(label)) + 2 * Number(/图文|制造业|工厂|工业|产线|科技|机械/.test(musicTitle(label)));
+  const candidates = options.filter(label => (beat(label) || /节奏|律动|动感/.test(musicTitle(label)))
+    && !/暗黑|恐怖|伤感|失恋/.test(musicTitle(label)))
+    .sort((a, b) => score(b) - score(a));
+  return candidates.find(label => !used.includes(song(label)))
+    ?? candidates.sort((a, b) => used.indexOf(song(b)) - used.indexOf(song(a)))[0];
+}
+
+async function setOption(page: Page, kind: 'music' | 'location', query: string, area = '', recentMusic?: readonly string[]): Promise<OptionSelection> {
   if (!query) return { skipped: '缺少匹配资料' };
   if (kind === 'music' && !(await page({ action: 'openMusic', kind })).ok) return { skipped: '没有配乐入口' };
   try {
-    const search = await until(async () => (await page({ action: kind === 'music' ? 'searchMusic' : 'searchLocation', kind, query })).ok || undefined, 1500, '未找到搜索框').catch(() => false);
-    if (!search) return { skipped: '没有搜索框' };
-    const choice = await until(async () => selectDouyinOption(kind, (await page({ action: 'options', kind })).options, query, area), kind === 'music' ? 8000 : 3000, '没有可信匹配').catch(() => undefined);
-    if (!choice || !(await page({ action: 'choose', kind, choice })).ok) return { skipped: '没有可信匹配' };
-    const name = choice.split('\n')[0]!.trim();
-    await until(async () => (await page({ action: 'state', kind })).applied.includes(name) || undefined, 3000, 'DOUYIN_OPTION_UNCONFIRMED: 未确认' + name + '已应用');
-    return { name };
+    for (const phrase of recentMusic ? [query, '图文卡点音乐'] : [query]) {
+      const search = await poll(async () => (await page({ action: kind === 'music' ? 'searchMusic' : 'searchLocation', kind, query: phrase })).ok || undefined, 1500);
+      if (!search) return { skipped: '没有搜索框' };
+      const choice = await poll(async () => {
+        const { options } = await page({ action: 'options', kind });
+        return recentMusic ? selectRhythmMusic(options, recentMusic) : selectDouyinOption(kind, options, phrase, area);
+      }, kind === 'music' ? 8000 : 3000);
+      if (!choice || !(await page({ action: 'choose', kind, choice })).ok) continue;
+      const name = musicTitle(choice);
+      await until(async () => (await page({ action: 'state', kind })).applied.includes(name) || undefined, 3000, 'DOUYIN_OPTION_UNCONFIRMED: 未确认' + name + '已应用');
+      return { name };
+    }
+    return { skipped: '没有可信匹配' };
   } finally { await page({ action: 'dismiss', kind }); }
 }
 
 function describeOption(selection?: OptionSelection): string | undefined {
   return selection && (selection.name ?? `已跳过：${selection.skipped}`);
+}
+
+async function setDouyinArticleTopics(page: Page, topics: string[]) {
+  const type = 'article';
+  const selected: string[] = [];
+  const snapshot = () => page({ action: 'state', type });
+  const matches = (actual: string[], expected: string[]) => JSON.stringify(actual) === JSON.stringify(expected);
+  const act = (action: 'openTopics' | 'searchTopic' | 'chooseTopic', timeout: number, query?: string) =>
+    poll(async () => (await page({ action, type, query })).ok || undefined, timeout);
+  if (!topics.length || !(await act('openTopics', 3000))) return selected;
+  for (const query of topics) {
+    if (await act('searchTopic', 3000, query) && await act('chooseTopic', 6000, query)) {
+      const expected = [...selected, query];
+      const confirmed = await poll(async () => {
+        const state = await snapshot();
+        return matches(state.pendingTopics, expected) || undefined;
+      }, 3000);
+      if (confirmed) {
+        selected.push(query);
+        continue;
+      }
+    }
+    if (!matches((await snapshot()).pendingTopics, selected)) {
+      throw new Error(`DOUYIN_TOPIC_UNCONFIRMED: 未能复核文章已选话题 #${query}`);
+    }
+  }
+  if (!(await page({ action: selected.length ? 'confirmTopics' : 'closeTopics', type })).ok) {
+    throw new Error('DOUYIN_TOPIC_UNCONFIRMED: 未能完成文章话题设置');
+  }
+  await until(async () => {
+    const state = await snapshot();
+    return (!state.topicDialogOpen && matches(state.topics, selected)) || undefined;
+  }, 3000, 'DOUYIN_TOPIC_UNCONFIRMED: 未能核对已添加的抖音话题');
+  return selected;
+}
+
+async function setDouyinPhotoTopics(page: Page, title: string, body: string, topics: string[]) {
+  const type = 'image_text';
+  const selected: DouyinPhotoTopicLink[] = [];
+  const snapshot = () => page({ action: 'state', type });
+  const same = (actual: unknown, expected: unknown) => JSON.stringify(actual) === JSON.stringify(expected);
+  const matches = (state: Awaited<ReturnType<Page>>, expected: DouyinPhotoTopicLink[]) =>
+    same(state.topics, expected.map(topic => topic.name)) && same(state.photoTopicLinks, expected)
+    && compact(state.text) === compact(body + state.topicText);
+  const matchesDraft = (expected: DouyinPhotoTopicLink[]) =>
+    async () => matches(await snapshot(), expected) || undefined;
+  const add = async (name: string, previous: DouyinPhotoTopicLink[]) => {
+    if (!(await page({ action: 'focusTopicEnd', type })).ok) return;
+    if (!await poll(async () => (await page({ action: 'openTopics', type })).ok || undefined, 3000)) return;
+    if (!await poll(async () => (await page({ action: 'searchTopic', type, query: name })).ok || undefined, 3000)) return;
+    const id = await poll(async () => (await page({ action: 'chooseTopic', type, query: name })).chosenTopicId || undefined, 6000);
+    if (!id) return;
+    const topic = { name, id };
+    const expected = [...previous, topic];
+    if (!await poll(async () => same((await snapshot()).topics, expected.map(topic => topic.name)) || undefined, 3000)) return;
+    if (await poll(matchesDraft(expected), 1000)) return topic;
+    if ((await page({ action: 'commitPhotoTopics', type })).ok
+      && await poll(matchesDraft(expected), 4000)) return topic;
+  };
+  if (topics.length) await until(matchesDraft([]), 6000, 'DOUYIN_READBACK_FAILED: 添加话题前未能复核图文正文');
+  for (const name of topics) {
+    const topic = await add(name, selected);
+    if (topic) {
+      selected.push(topic);
+      continue;
+    }
+    const state = await snapshot();
+    if (matches(state, selected)) continue;
+    const cleanupError = `DOUYIN_TOPIC_UNCONFIRMED: 未能清理图文中的未确认话题 #${name}`;
+    // Rebuild from the original prose after a failed search or a chip without
+    // an annotation. Editing the DOM suffix can leave it in EditorKit's model.
+    if (!(await page({ action: 'clearPhotoDescription', type })).ok) throw new Error(cleanupError);
+    await until(async () => {
+      const empty = await snapshot();
+      return (!compact(empty.text) && !empty.topics.length && !empty.photoTopicLinks.length) || undefined;
+    }, 3000, cleanupError);
+    if (!(await page({ action: 'write', type, title, text: body })).ok) throw new Error(cleanupError);
+    await until(matchesDraft([]), 3000, cleanupError);
+    const restored: DouyinPhotoTopicLink[] = [];
+    for (const previous of selected) {
+      const kept = await add(previous.name, restored);
+      if (kept?.id !== previous.id) throw new Error(cleanupError);
+      restored.push(kept);
+    }
+  }
+  return selected;
 }
 
 export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocument, coverPath: string, settings: Settings | undefined, context: DouyinContext | undefined, entry: string) {
@@ -230,7 +346,7 @@ export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocumen
         visibleThumbnails = state.pictureSlots;
         verifiedPictures = state.pictures.length;
         if (verifiedPictures === index && expectedPictures.every((src, i) => src === state.pictures[i])) return state.pictures;
-      }, 15000, () => `DOUYIN_UPLOAD_FAILED: 第 ${index}/${paths.length} 张图已交给编辑器，校验超时（可见缩略图候选 ${visibleThumbnails}，已读到图片 ${verifiedPictures}）`);
+      }, 45_000, () => `DOUYIN_UPLOAD_FAILED: 第 ${index}/${paths.length} 张图已交给编辑器，校验超时（可见缩略图候选 ${visibleThumbnails}，已读到图片 ${verifiedPictures}）`);
     }
   }
   let enteredArticle = false;
@@ -238,54 +354,68 @@ export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocumen
     if ((await snapshot()).ok) return true;
     if (type === 'article' && !enteredArticle) enteredArticle = (await page({ action: 'startArticle' })).ok;
   }, 15000, 'DOUYIN_EDITOR_UNAVAILABLE: 未找到对应编辑器，请查看账号权限和页面');
-  const rendered = type === 'article' ? renderArticleDocument(doc, 'douyin') : undefined;
+  const topics = normalizeArticleTags(doc.tags);
+  const bodyDocument = { ...doc, tags: [] };
+  const rendered = type === 'article' ? renderArticleDocument(bodyDocument, 'douyin') : undefined;
   const discloseInArticle = type === 'article' && settings.aiGenerated && !(await snapshot()).declaration;
   const disclosure = discloseInArticle ? '本文内容由 AI 生成。' : '';
   if (disclosure && rendered) {
     rendered.html += '<p>' + disclosure + '</p>';
     rendered.text += '\n\n' + disclosure;
   }
-  const body = rendered?.text ?? douyinDescription(doc);
+  const body = rendered?.text ?? douyinDescription(bodyDocument);
   if (type === 'article' && ([...doc.title].length > 30 || [...body].length > 20000))
     throw new Error('DOUYIN_ARTICLE_LIMIT: 文章标题最多 30 字，正文最多 20000 字');
   if (!(await page({ action: 'write', type, title: doc.title, text: body, html: rendered?.html })).ok) throw new Error('DOUYIN_WRITE_FAILED: 标题或正文未写入');
   if (type === 'article') {
     const previousCover = (await snapshot()).cover;
     await uploadEditorImage(contents, page, origin, coverPath, type);
-    let confirmed = false;
+    let lastConfirmation = 0;
     await until(async () => {
-      const state = await page({ action: confirmed ? 'coverState' : 'confirmCover', type });
-      confirmed ||= state.ok;
+      const state = await page({ action: 'coverState', type });
+      // The cropper can stay open after an early confirmation while its image is loading.
+      // Retry only while that same editor is still visible, with time for the upload to finish.
+      if (state.coverEditing && Date.now() - lastConfirmation >= 20_000
+        && (await page({ action: 'confirmCover', type })).ok) lastConfirmation = Date.now();
       return !state.coverEditing && state.cover && state.cover !== previousCover ? state.cover : undefined;
-    }, 35000, 'DOUYIN_COVER_NOT_APPLIED: 文章封面尚未应用');
+    }, 80_000, 'DOUYIN_COVER_NOT_APPLIED: 文章封面尚未应用');
   }
   if (settings.aiGenerated && !discloseInArticle && !(await snapshot()).declaration.match(/内容由\s*AI\s*生成/i)) {
     if (!(await page({ action: 'declaration' })).ok) throw new Error('DOUYIN_DECLARATION_REQUIRED: 未找到 AI 内容声明入口');
     await until(async () => (await page({ action: 'selectAI' })).ok || undefined, 3000, 'DOUYIN_DECLARATION_REQUIRED: 未找到 AI 内容声明');
     if (!(await page({ action: 'confirmAI' })).ok) throw new Error('DOUYIN_DECLARATION_REQUIRED: AI 声明未保存');
   }
-  const musicQuery = settings.musicQuery?.trim() || context?.industry.split(/[，、。；]/)[0]?.trim().slice(0, 30) || '';
-  const music = await setOption(page, 'music', musicQuery);
+  const manualMusicQuery = settings.musicMode === 'auto' ? '' : settings.musicQuery?.trim();
+  const music = manualMusicQuery ? await setOption(page, 'music', manualMusicQuery)
+    : await setOption(page, 'music', manufacturingMusicQuery, '', await context?.recentMusic?.() ?? []);
   const location = type === 'image_text' ? await setOption(page, 'location', context?.companyName || '', context?.serviceArea) : undefined;
+  const photoTopicLinks = type === 'image_text' ? await setDouyinPhotoTopics(page, doc.title, body, topics) : [];
+  const topicsApplied = type === 'image_text' ? photoTopicLinks.map(topic => topic.name) : await setDouyinArticleTopics(page, topics);
+  const topicsUnmatched = topics.filter(topic => !topicsApplied.includes(topic));
+  const expectedLayout = rendered?.structuralExpectations;
   const expectedText = rendered ? doc.blocks.flatMap(block => {
     if (block.type === 'image') return block.caption || '';
     if (block.type === 'list') return block.items;
     return block.type === 'divider' ? '' : block.text;
-  }).join('') + normalizeArticleTags(doc.tags).map(t => '#' + t).join('') + disclosure : body;
+  }).join('') + disclosure : body;
   const verified = await until(async () => {
     const s = await snapshot();
     if (s.error) throw new Error('DOUYIN_VALIDATION_FAILED: ' + s.error);
     const galleryMatches = type === 'article' || (expectedPictures.length === s.pictures.length
       && expectedPictures.every((v, i) => v === s.pictures[i]) && s.cover === expectedPictures[0]);
-    if (s.title === doc.title && compact(s.text) === compact(expectedText) && galleryMatches && s.cover
+    if (s.title === doc.title && compact(s.text) === compact(expectedText + s.topicText) && galleryMatches && s.cover
+      && JSON.stringify(s.topics) === JSON.stringify(topicsApplied)
+      && JSON.stringify(s.photoTopicLinks) === JSON.stringify(photoTopicLinks)
+      && (!expectedLayout || (s.layout.headings === expectedLayout.headings
+        && s.layout.lists === expectedLayout.lists && s.layout.quotes === expectedLayout.quotes))
       && s.bodyImages === (rendered?.structuralExpectations.images ?? 0)
       && (!music.name || s.applied.includes(music.name))
       && (!settings.aiGenerated || discloseInArticle || /内容由\s*AI\s*生成/i.test(s.declaration))) return s;
-  }, 6000, 'DOUYIN_READBACK_FAILED: 标题、正文、图片顺序、封面、配乐或声明与稿件不符');
-  const { text, pictures, cover, declaration, bodyImages } = verified;
+  }, 6000, 'DOUYIN_READBACK_FAILED: 标题、正文或排版、话题、图片顺序、封面、配乐或声明与稿件不符');
+  const { text, layout, pictures, cover, declaration, bodyImages } = verified;
   const musicSelection = music.name ? verified.applied : null;
-  verifiedDrafts.set(contents, { text, pictures, cover, declaration, bodyImages, musicSelection, contentType: type });
-  return { status: 'filled', message: '抖音编辑器已填充并核对', contentType: type, coverUploaded: true, coverStatus: 'applied', verified: true, imageCount: paths.length, music: describeOption(music), location: describeOption(location) };
+  verifiedDrafts.set(contents, { text, layout, topics: topicsApplied, photoTopicLinks, pictures, cover, declaration, bodyImages, musicSelection, contentType: type });
+  return { status: 'filled', message: '抖音编辑器已填充并核对', contentType: type, coverUploaded: true, coverStatus: 'applied', verified: true, imageCount: paths.length, topicsApplied, topicsUnmatched, music: describeOption(music), location: describeOption(location) };
 }
 
 export async function publishDouyinDraft(
@@ -334,7 +464,7 @@ export async function publishDouyinDraft(
   }
   const managementUrl = new URL(douyinManagementPath, entry).href;
   const end = Date.now() + 15000;
-  const lookup = { title, contentType: verified.contentType, from: submittedAt, to: submittedAt + 3 * 60_000 };
+  const lookup = { title, contentType: verified.contentType, topics: verified.topics, from: submittedAt, to: submittedAt + 3 * 60_000 };
   const verifiedResult = (work: DouyinWorkReceipt) => ({ ...result('success', 'management_verified', douyinWorkLabels[work.state]), douyinWork: work });
   let uncertain = result('result_uncertain', 'result_check', '已触发抖音提交，平台回执待确认');
   while (!contents.isDestroyed() && Date.now() < end) {

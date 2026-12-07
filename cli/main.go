@@ -83,6 +83,7 @@ type fillInput struct {
 
 type douyinOptions struct {
 	ContentType string `json:"contentType"`
+	MusicMode   string `json:"musicMode,omitempty"`
 	MusicQuery  string `json:"musicQuery,omitempty"`
 	AIGenerated *bool  `json:"aiGenerated,omitempty"`
 }
@@ -730,6 +731,9 @@ func validateFill(input fillInput) error {
 		if options == nil || (options.ContentType != "image_text" && options.ContentType != "article") {
 			return usageError("抖音须指定 platformOptions.douyin.contentType 为 image_text 或 article")
 		}
+		if options.MusicMode != "" && options.MusicMode != "auto" && options.MusicMode != "manual" {
+			return usageError("抖音 musicMode 须为 auto 或 manual")
+		}
 		if len([]rune(options.MusicQuery)) > 80 {
 			return usageError("musicQuery 最多 80 字")
 		}
@@ -1215,7 +1219,7 @@ func commandSchema() json.RawMessage {
 			"coverPath":      "absolute local path to an existing image; required for all platforms except lieju; WeChat requires PNG/JPEG under 10 MB",
 			"confirmPublish": "must be true for publish",
 			"platformOptions": map[string]any{
-				"douyin": map[string]any{"contentType": "required: image_text or article", "musicQuery": "Search keywords default to the project industry. Publishing either Douyin format requires verified music.", "aiGenerated": "defaults to true"},
+				"douyin": map[string]any{"contentType": "required: image_text or article", "musicMode": "auto searches for rhythmic manufacturing accompaniment and rotates recent tracks; manual uses musicQuery", "musicQuery": "Supply a track or search keywords when explicitly requested. Publishing either format requires verified music.", "aiGenerated": "defaults to true"},
 				"lieju":  map[string]any{"defaults": "uses current project publishingDefaults.lieju", "price": "positive integer string, defaults to 1", "manualSubmitOnly": true},
 				"usage":  "omit to use current project defaults; only send when the user explicitly requests a one-shot override",
 				"baijia": map[string]any{

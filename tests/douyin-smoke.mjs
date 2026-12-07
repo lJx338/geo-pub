@@ -34,11 +34,12 @@ try {
   app = await launch();
   const win = await app.firstWindow();
   const image = resolve('build/icon.png');
-  const doc = {title:'测试图文',blocks:[{type:'paragraph',text:'测试段落'},{type:'heading',level:2,text:'测试标题'}],tags:['测试']};
-  const fill = (contentType,scenario='ok',document=doc) => app.evaluate(({BrowserWindow},args) =>
-    global.adapter.fillDouyinDraft(BrowserWindow.getAllWindows()[0].webContents,args.document,args.image,{contentType:args.contentType,aiGenerated:true,musicQuery:'轻音乐'},
-      {companyName:'同名公司',serviceArea:'',industry:'',materialPath:async ()=>args.second},args.entry),
-    {document,image,second:resolve('build/appx/Square44x44Logo.png'),contentType,entry:url+'/?scenario='+scenario});
+  const doc = {title:'测试图文',blocks:[{type:'paragraph',text:'测试段落'},{type:'heading',level:2,text:'测试标题'}],tags:['＃水球训练','水球训练','#深圳体育']};
+  const expectedTopics = ['水球训练', '深圳体育'];
+  const fill = (contentType,scenario='ok',document=doc,musicQuery='轻音乐',recentMusic=[]) => app.evaluate(({BrowserWindow},args) =>
+    global.adapter.fillDouyinDraft(BrowserWindow.getAllWindows()[0].webContents,args.document,args.image,{contentType:args.contentType,aiGenerated:true,musicQuery:args.musicQuery},
+      {companyName:'同名公司',serviceArea:'',materialPath:async ()=>args.second,recentMusic:async ()=>args.recentMusic},args.entry),
+    {document,image,second:resolve('build/appx/Square44x44Logo.png'),contentType,musicQuery,recentMusic,entry:url+'/?scenario='+scenario});
   const publish = () => app.evaluate(({BrowserWindow},args) =>
     global.adapter.publishDouyinDraft(BrowserWindow.getAllWindows()[0].webContents,args.title,args.url,async () => undefined),{title:doc.title,url});
   const match = (kind, choices, query, area) => app.evaluate((_, args) =>
@@ -50,8 +51,26 @@ try {
   assert.equal(photo.imageCount,2);
   assert.equal(photo.music,'舒缓轻音乐');
   assert.match(photo.location,/已跳过/);
+  assert.equal(await win.evaluate(() => window.bodyPasted), true);
+  assert.match(await win.locator('[contenteditable]').innerText(), /测试段落\n+测试标题/);
+  assert.deepEqual(photo.topicsApplied, expectedTopics);
+  assert.deepEqual(await win.locator('[contenteditable] [data-mention]').allTextContents(), ['水球训练', '#深圳体育']);
   assert.equal(await win.evaluate(()=>window.submissions || 0),0);
   assert.match((await publish()).message,/已提交审核/);
+  const firstRhythm = await fill('image_text', 'ok', doc, '');
+  assert.equal(await win.evaluate(() => window.musicSearchQuery), '适合发制造业图文，同时有节奏感的卡点音乐');
+  assert.equal(firstRhythm.music, '图文卡点快闪节奏（剪辑版）');
+  const nextRhythm = await fill('article', 'ok', doc, '', ['图文卡点快闪节奏']);
+  assert.equal(nextRhythm.music, '自动化产线鼓点');
+  assert.equal(await win.locator('[contenteditable] h2').innerText(), '测试标题');
+  await win.locator('[contenteditable] h2').evaluate(heading => {
+    const paragraph = document.createElement('p');
+    paragraph.textContent = heading.textContent;
+    heading.replaceWith(paragraph);
+  });
+  const flattenedArticle = await publish();
+  assert.equal(flattenedArticle.errorCode, 'DOUYIN_PUBLISH_LAYOUT');
+  assert.equal(flattenedArticle.primaryClicked, false);
   const unmatchedMusic = await fill('image_text','no-music');
   assert.match(unmatchedMusic.music,/没有可信匹配/);
   const missingMusic = await publish();
@@ -67,7 +86,51 @@ try {
   const article = await fill('article');
   assert.equal(article.verified,true);
   assert.equal(article.music,'舒缓轻音乐');
+  assert.equal(await win.evaluate(() => window.bodyPasted), true);
+  assert.deepEqual(article.topicsApplied, expectedTopics);
+  assert.deepEqual(await win.locator('.topicSelector-fixture .topicText-fixture').allTextContents(), ['#水球训练', '#深圳体育']);
+  assert.doesNotMatch(await win.locator('[contenteditable]').innerText(), /水球训练|深圳体育/);
   assert.match((await publish()).message,/已提交审核/);
+
+  await fill('image_text');
+  await win.locator('[contenteditable] [data-mention="#"]').evaluate(element => element.replaceWith(element.textContent));
+  const plainTopic = await publish();
+  assert.equal(plainTopic.errorCode, 'DOUYIN_PUBLISH_TOPICS');
+  assert.equal(plainTopic.primaryClicked, false);
+  assert.equal(await win.evaluate(() => window.submissions || 0), 0);
+
+  const delayedPhotoTopics = await fill('image_text', 'topic-delayed', { ...doc, tags: [...expectedTopics, '批次追溯'] });
+  assert.deepEqual(delayedPhotoTopics.topicsApplied, [...expectedTopics, '批次追溯']);
+  assert.deepEqual(delayedPhotoTopics.topicsUnmatched, []);
+  await win.locator('[contenteditable]').evaluate(el => {
+    el.__reactFiber$fixture.return.memoizedProps.textExtra.pop();
+  });
+  const lostTopicLink = await publish();
+  assert.equal(lostTopicLink.errorCode, 'DOUYIN_PUBLISH_TOPICS');
+  assert.equal(lostTopicLink.primaryClicked, false);
+
+  const photoWithoutTopicLink = await fill('image_text', 'topic-unserialized', { ...doc, tags: ['水球训练', '批次追溯', '深圳体育'] });
+  assert.deepEqual(photoWithoutTopicLink.topicsApplied, expectedTopics);
+  assert.deepEqual(photoWithoutTopicLink.topicsUnmatched, ['批次追溯']);
+  assert.doesNotMatch(await win.locator('[contenteditable]').innerText(), /批次追溯/);
+  assert.match((await publish()).message, /已提交审核/);
+
+  for (const type of ['image_text', 'article']) {
+    const partial = await fill(type, 'topic-mixed', { ...doc, tags: ['水球训练', '未匹配话题', '深圳体育'] });
+    assert.deepEqual(partial.topicsApplied, expectedTopics);
+    assert.deepEqual(partial.topicsUnmatched, ['未匹配话题']);
+    assert.doesNotMatch(await win.locator('[contenteditable]').innerText(), /未匹配话题/);
+    assert.match((await publish()).message, /已提交审核/);
+    assert.equal(await win.evaluate(() => window.submissions), 1);
+
+    const allSkipped = await fill(type, 'topic-missing', { ...doc, tags: ['未匹配话题'] });
+    assert.deepEqual(allSkipped.topicsApplied, []);
+    assert.deepEqual(allSkipped.topicsUnmatched, ['未匹配话题']);
+    assert.doesNotMatch(await win.locator('[contenteditable]').innerText(), /#/);
+    assert.equal(await win.locator('[role=dialog]').count(), 0);
+    assert.match((await publish()).message, /已提交审核/);
+  }
+  assert.deepEqual((await fill('article', 'topic-missing', { ...doc, tags: [] })).topicsApplied, []);
 
   assert.equal((await fill('article', 'cover-portal')).coverStatus, 'applied');
   assert.equal(await win.getByRole('heading', { name: '编辑封面' }).count(), 0);
