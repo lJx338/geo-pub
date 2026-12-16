@@ -1,5 +1,7 @@
 import { normalizeArticleTags } from './article-document.js';
 
+export const NETEASE_DRAFT_TIMEOUT_MS = 15 * 60 * 1000;
+
 // Lingxi's publishing policy, not a claim about each platform's own rules.
 export function distributionInputIssues(platforms: readonly string[], tags: readonly string[], coverPath: string) {
   const issues: Array<{ code: string; field: 'coverPath' | 'tags'; message: string }> = [];

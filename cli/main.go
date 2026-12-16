@@ -89,10 +89,15 @@ type douyinOptions struct {
 }
 
 type platformOptions struct {
-	Douyin *douyinOptions `json:"douyin,omitempty"`
-	Lieju  *liejuOptions  `json:"lieju,omitempty"`
-	Baijia *baijiaOptions `json:"baijia,omitempty"`
-	Wechat *wechatOptions `json:"wechat,omitempty"`
+	Penguin *penguinOptions `json:"penguin,omitempty"`
+	Douyin  *douyinOptions  `json:"douyin,omitempty"`
+	Lieju   *liejuOptions   `json:"lieju,omitempty"`
+	Baijia  *baijiaOptions  `json:"baijia,omitempty"`
+	Wechat  *wechatOptions  `json:"wechat,omitempty"`
+}
+
+type penguinOptions struct {
+	ImageAIDeclaration string `json:"imageAiDeclaration"`
 }
 
 type liejuOptions struct {
@@ -292,10 +297,15 @@ func run(args []string) (string, json.RawMessage, error) {
 		if command == "publish" {
 			action = "draft.publish"
 		}
+		timeout := publishTimeout
+		if input.Platform == "netease" {
+			// Keep the CLI connected while the desktop waits for native image uploads.
+			timeout = 16 * time.Minute
+		}
 		return call(command, controlRequest{
 			Action: action, ProjectID: input.ProjectID, Platform: input.Platform, Document: input.Document,
 			CoverPath: input.CoverPath, ConfirmPublish: input.ConfirmPublish, PlatformOptions: input.PlatformOptions,
-		}, publishTimeout)
+		}, timeout)
 	case "doctor":
 		return command, doctor(), nil
 	case "content":
@@ -605,7 +615,7 @@ func call(command string, request controlRequest, timeout time.Duration) (string
 		if errors.As(err, &typed) && typed.code == "CONTROL_READ_TIMEOUT" && (command == "fill" || command == "publish") {
 			return command, nil, &cliError{
 				code:       typed.code,
-				message:    "桌面端 4 分钟内尚未返回结果，网络可能过慢，原任务也可能仍在执行",
+				message:    fmt.Sprintf("桌面端 %d 分钟内尚未返回结果，网络可能过慢，原任务也可能仍在执行", int(timeout/time.Minute)),
 				suggestion: "先检查网络，不要立即重复发布；运行 geo-publisher status，待 busy=false 后再 inspect 对应平台",
 			}
 		}
@@ -722,6 +732,11 @@ func validateFill(input fillInput) error {
 	}
 	if !platforms[input.Platform] {
 		return usageError("fill 支持 platform=baijia、toutiao、zhihu、penguin、sohu、netease、wechat、lieju 或 douyin")
+	}
+	if options := input.PlatformOptions.Penguin; options != nil {
+		if input.Platform != "penguin" || (options.ImageAIDeclaration != "all" && options.ImageAIDeclaration != "none") {
+			return usageError("platformOptions.penguin.imageAiDeclaration 仅用于企鹅号，须根据素材来源明确指定 all 或 none")
+		}
 	}
 	if input.Platform == "lieju" && (len([]rune(input.Document.Title)) < 5 || len([]rune(input.Document.Title)) > 30) {
 		return usageError("列举网标题必须为 5～30 字")
@@ -1219,9 +1234,10 @@ func commandSchema() json.RawMessage {
 			"coverPath":      "absolute local path to an existing image; required for all platforms except lieju; WeChat requires PNG/JPEG under 10 MB",
 			"confirmPublish": "must be true for publish",
 			"platformOptions": map[string]any{
-				"douyin": map[string]any{"contentType": "required: image_text or article", "musicMode": "auto searches for rhythmic manufacturing accompaniment and rotates recent tracks; manual uses musicQuery", "musicQuery": "Supply a track or search keywords when explicitly requested. Publishing either format requires verified music.", "aiGenerated": "defaults to true"},
-				"lieju":  map[string]any{"defaults": "uses current project publishingDefaults.lieju", "price": "positive integer string, defaults to 1", "manualSubmitOnly": true},
-				"usage":  "omit to use current project defaults; only send when the user explicitly requests a one-shot override",
+				"penguin": map[string]any{"imageAiDeclaration": "optional: all when all images shown in the declaration are AI-generated, or none when none are; omit when unknown or mixed and handle the declaration in the account"},
+				"douyin":  map[string]any{"contentType": "required: image_text or article", "musicMode": "auto searches for rhythmic manufacturing accompaniment and rotates recent tracks; manual uses musicQuery", "musicQuery": "Supply a track or search keywords when explicitly requested. Publishing either format requires verified music.", "aiGenerated": "defaults to true"},
+				"lieju":   map[string]any{"defaults": "uses current project publishingDefaults.lieju", "price": "positive integer string, defaults to 1", "manualSubmitOnly": true},
+				"usage":   "omit to use current project defaults; only send when the user explicitly requests a one-shot override",
 				"baijia": map[string]any{
 					"smartCreation": "optional array: autoPodcast, convertToDynamic; empty selects none",
 					"declarations":  "optional array: aiGenerated, source; empty selects none",

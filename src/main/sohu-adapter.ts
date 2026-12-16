@@ -2,6 +2,8 @@ import type { WebContents } from 'electron';
 import { contentMatchesExpected } from './content-verification.js';
 import { resumeVisibleDraft } from './editor-draft.js';
 import { fillArticleCover, type ArticleCoverResult } from './article-cover.js';
+import { renderArticleDocument, type ArticleDocument } from '../shared/article-document.js';
+import { ensureSohuBodyImageEditor, prepareSohuBody, uploadSohuBodyImages, verifySohuBodyImages } from './sohu-body-images.js';
 
 const PUBLISH_URL = 'https://mp.sohu.com/mpfe/v4/contentManagement/news/addarticle?contentStatus=1';
 
@@ -22,6 +24,7 @@ export interface SohuDraftFillResult extends ArticleCoverResult {
   summaryUnavailable: boolean;
   aiContentFound: boolean;
   aiContentSelected: boolean;
+  bodyImagesUploaded: number;
   publishButtonDetected: boolean;
   url: string;
 }
@@ -318,7 +321,11 @@ async function applyOptionalSettings(webContents: WebContents): Promise<{ summar
   return { summaryClicked: false, summaryGenerated: false, summaryUnavailable: false, aiContentFound: ai.found, aiContentSelected: ai.selected };
 }
 
-export async function fillSohuDraft(webContents: WebContents, title: string, html: string, coverPath = ''): Promise<SohuDraftFillResult> {
+export async function fillSohuDraft(webContents: WebContents, document: ArticleDocument, coverPath = ''): Promise<SohuDraftFillResult> {
+  const { title } = document;
+  const rendered = renderArticleDocument(document, 'sohu');
+  const prepared = prepareSohuBody(document);
+  const initialHtml = prepared.images.length ? renderArticleDocument(prepared.document, 'sohu').html : rendered.html;
   try {
     await ensureSohuEditor(webContents);
   } catch (error) {
@@ -327,8 +334,9 @@ export async function fillSohuDraft(webContents: WebContents, title: string, htm
     throw new Error(`SOHU_EDITOR_STAGE_FAILED: ${message}`);
   }
   let content: Awaited<ReturnType<typeof fillContent>>;
+  if (prepared.images.length) await ensureSohuBodyImageEditor(webContents);
   try {
-    content = await fillContent(webContents, title, html);
+    content = await fillContent(webContents, title, initialHtml);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`SOHU_CONTENT_SCRIPT_FAILED: ${message}`);
@@ -339,13 +347,14 @@ export async function fillSohuDraft(webContents: WebContents, title: string, htm
     throw error;
   }
   if (!content.formatVerification.preserved) throw new Error(`SOHU_FORMAT_DEGRADED: 搜狐号编辑器未保留${content.formatVerification.degradedBlocks.join('、')}`);
+  const uploaded = await uploadSohuBodyImages(webContents, prepared.images);
   await delay(1_000);
-  const beforeSettings = await webContents.executeJavaScript(contentScript(title, html, false));
+  const beforeSettings = await webContents.executeJavaScript(contentScript(title, rendered.html, false));
   if (!beforeSettings.titleFilled || !beforeSettings.bodyFilled) throw new Error(`SOHU_CONTENT_NOT_STABLE_BEFORE_SETTINGS: title=${beforeSettings.titleFilled}, body=${beforeSettings.bodyFilled}`);
   if (!beforeSettings.formatVerification.preserved) throw new Error(`SOHU_FORMAT_DEGRADED: 搜狐号编辑器未保留${beforeSettings.formatVerification.degradedBlocks.join('、')}`);
   const optional = await applyOptionalSettings(webContents);
   const cover = await fillArticleCover(webContents, 'sohu', coverPath);
-  const stableContent = await webContents.executeJavaScript(contentScript(title, html, false));
+  const stableContent = await webContents.executeJavaScript(contentScript(title, rendered.html, false));
   if (!stableContent.titleFilled || !stableContent.bodyFilled) throw new Error(`SOHU_CONTENT_NOT_STABLE: title=${stableContent.titleFilled}, body=${stableContent.bodyFilled}`);
   if (!stableContent.formatVerification.preserved) throw new Error(`SOHU_FORMAT_DEGRADED: 搜狐号编辑器未保留${stableContent.formatVerification.degradedBlocks.join('、')}`);
   const finalState = await webContents.executeJavaScript(`(() => {
@@ -355,5 +364,6 @@ export async function fillSohuDraft(webContents: WebContents, title: string, htm
     return { publishButtonDetected, url: location.href };
   })()`);
   await delay(500);
-  return { ...content, ...stableContent, ...optional, ...cover, ...finalState };
+  await verifySohuBodyImages(webContents, prepared.images, uploaded, rendered.structuralExpectations.images);
+  return { ...content, ...stableContent, ...optional, ...cover, ...finalState, bodyImagesUploaded: uploaded.length };
 }

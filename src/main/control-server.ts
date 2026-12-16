@@ -4,6 +4,7 @@ import { createServer, type AddressInfo, type Server, type Socket } from 'node:n
 import { controlRequestSchema, type ControlRequest, type ControlResponse } from '../shared/protocol.js';
 import { controlEndpoint, setActiveControlEndpoint } from './runtime-paths.js';
 import { AttentionRequiredError } from './attention-required.js';
+import { NETEASE_DRAFT_TIMEOUT_MS } from '../shared/distribution-requirements.js';
 
 const MAX_REQUEST_BYTES = 5 * 1024 * 1024;
 
@@ -80,6 +81,9 @@ export class ControlServer {
       if (!this.validToken(parsed.token)) {
         this.reply(socket, { id, ok: false, error: { code: 'UNAUTHORIZED', message: '本地控制令牌不匹配' } });
         return;
+      }
+      if ((parsed.action === 'draft.fill' || parsed.action === 'draft.publish') && parsed.platform === 'netease') {
+        socket.setTimeout(NETEASE_DRAFT_TIMEOUT_MS + 60_000);
       }
       const data = await this.handler(parsed);
       this.reply(socket, { id, ok: true, data });

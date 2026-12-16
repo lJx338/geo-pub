@@ -390,7 +390,7 @@ export class DistributionService {
 
   private optionsFor(projectId: string, override?: PlatformOptions): PlatformOptions {
     const defaults = this.publishingDefaults(projectId);
-    return { ...(override?.douyin ? { douyin: platformOptionsSchema.parse({ douyin: override.douyin }).douyin } : {}), baijia: resolveBaijiaSettings(defaults, override?.baijia), ...(defaults?.lieju || override?.lieju ? { lieju: resolveLiejuSettings(defaults, override?.lieju) } : {}), ...(override?.wechat ? { wechat: override.wechat } : {}) };
+    return { ...(override?.douyin ? { douyin: platformOptionsSchema.parse({ douyin: override.douyin }).douyin } : {}), baijia: resolveBaijiaSettings(defaults, override?.baijia), ...(defaults?.lieju || override?.lieju ? { lieju: resolveLiejuSettings(defaults, override?.lieju) } : {}), ...(override?.wechat ? { wechat: override.wechat } : {}), ...(override?.penguin ? { penguin: override.penguin } : {}) };
   }
 
   private async markArticlePublished(projectId: string, article: ContentItem, taskId: string, platforms: Platform[], source: 'desktop' | 'cli'): Promise<void> {

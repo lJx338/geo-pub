@@ -2,7 +2,9 @@ import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import type { WebContents } from 'electron';
+import { renderArticleDocument, type ArticleDocument } from '../shared/article-document.js';
 import { baijiaSettingsSchema, defaultBaijiaSettings, type BaijiaSettings } from '../shared/platform-settings.js';
+import { baijiaBodyImageStep, baijiaBodyWithImageSlots } from './baijia-body-images.js';
 
 const PUBLISH_URL = 'https://baijiahao.baidu.com/builder/rc/edit';
 const BAIJIA_MAX_COVER_DIMENSION = 5_000;
@@ -118,7 +120,7 @@ async function prepareBaijiaCoverUpload(
   }
 }
 
-async function setFileInput(webContents: WebContents, selector: string, filePath: string): Promise<void> {
+async function setFileInput(webContents: WebContents, selector: string, filePath: string, missingCode = 'BAIJIA_COVER_FILE_INPUT_NOT_FOUND'): Promise<void> {
   const debuggerApi = webContents.debugger;
   const attachedHere = !debuggerApi.isAttached();
   if (attachedHere) debuggerApi.attach('1.3');
@@ -128,7 +130,7 @@ async function setFileInput(webContents: WebContents, selector: string, filePath
       nodeId: documentNode.root.nodeId,
       selector,
     }) as { nodeId: number };
-    if (!query.nodeId) throw new Error('BAIJIA_COVER_FILE_INPUT_NOT_FOUND');
+    if (!query.nodeId) throw new Error(missingCode);
     await debuggerApi.sendCommand('DOM.setFileInputFiles', { files: [filePath], nodeId: query.nodeId });
   } finally {
     if (attachedHere && debuggerApi.isAttached()) debuggerApi.detach();
@@ -250,6 +252,76 @@ async function fillContent(webContents: WebContents, title: string, html: string
   if (result?.error) throw new Error(result.error);
   await delay(700);
   return result;
+}
+
+type BodyImageStep = Parameters<typeof baijiaBodyImageStep>[0];
+type BodyImagePollStep = Exclude<BodyImageStep, 'finish' | 'cleanup'>;
+type BodyImageState = { ok?: boolean; selector?: string; error?: string; images?: number; text?: number; markersRemain?: boolean };
+const bodyImageStepLabels: Record<BodyImagePollStep, string> = {
+  open: '打开插图工具栏', file: '找到本地上传控件', confirm: '等待上传并确认', verify: '核对图片是否出现在指定位置', cancel: '关闭上传窗口',
+};
+
+class BodyImageStepTimeout extends Error {
+  constructor(readonly step: BodyImagePollStep) { super(`${bodyImageStepLabels[step]}超时`); }
+}
+
+function bodyImageStep(webContents: WebContents, action: BodyImageStep, marker = '', alt = '', markers: string[] = []): Promise<BodyImageState> {
+  return webContents.executeJavaScript(`(${baijiaBodyImageStep.toString()})(${JSON.stringify(action)}, ${JSON.stringify(marker)}, ${JSON.stringify(alt)}, ${JSON.stringify(markers)})`);
+}
+
+async function waitForBodyImageStep(webContents: WebContents, action: BodyImagePollStep, marker: string, alt: string, timeout: number): Promise<BodyImageState> {
+  const deadline = Date.now() + timeout;
+  do {
+    const state = await bodyImageStep(webContents, action, marker, alt);
+    if (state.error) throw new Error(state.error);
+    if (state.ok || state.selector) return state;
+    await delay(250);
+  } while (Date.now() < deadline);
+  throw new BodyImageStepTimeout(action);
+}
+
+async function uploadBodyImages(webContents: WebContents, images: ReturnType<typeof baijiaBodyWithImageSlots>['images'], content: Omit<BaijiaDraftFillResult, 'coverUploaded' | 'aiDeclarationSelected'>): Promise<void> {
+  if (!images.length) return;
+  const directory = await mkdtemp(join(tmpdir(), 'geo-baijia-body-'));
+  const markers = images.map(image => image.marker);
+  try {
+    for (const [index, image] of images.entries()) {
+      try {
+        const path = join(directory, image.filename);
+        await writeFile(path, image.bytes, { mode: 0o600 });
+        const alt = image.alt ?? '';
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await waitForBodyImageStep(webContents, 'open', image.marker, alt, 1_000);
+          const { selector } = await waitForBodyImageStep(webContents, 'file', image.marker, alt, 10_000);
+          if (!selector) throw new Error('本地上传控件不可用');
+          await setFileInput(webContents, selector, path, 'BAIJIA_BODY_IMAGE_FILE_INPUT_NOT_FOUND');
+          try {
+            await waitForBodyImageStep(webContents, 'confirm', image.marker, alt, 45_000);
+            break;
+          } catch (error) {
+            if (attempt > 0 || !(error instanceof BodyImageStepTimeout) || error.step !== 'confirm') throw error;
+            await waitForBodyImageStep(webContents, 'cancel', image.marker, alt, 5_000);
+          }
+        }
+        await waitForBodyImageStep(webContents, 'verify', image.marker, alt, 20_000);
+      } catch (error) {
+        throw new Error(`BAIJIA_BODY_IMAGE_UPLOAD_FAILED: 第 ${index + 1} 张正文图片：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const readback = await bodyImageStep(webContents, 'finish', '', '', markers);
+    const expected = content.formatVerification.expected.images + images.length;
+    if (readback.error || readback.markersRemain || readback.images !== expected) {
+      throw new Error(`BAIJIA_FORMAT_DEGRADED: 百家号正文插图回读不完整，预期 ${expected} 张，实际 ${readback.images ?? 0} 张`);
+    }
+    content.formatVerification.expected.images = expected;
+    content.formatVerification.actual.images = readback.images;
+    content.bodyTextLength = readback.text ?? content.bodyTextLength;
+  } catch (error) {
+    await bodyImageStep(webContents, 'cleanup', '', '', markers).catch(() => undefined);
+    throw error;
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 }
 
 const baijiaSettingLabels = {
@@ -572,8 +644,7 @@ async function uploadCover(webContents: WebContents, coverPath: string): Promise
 
 export async function fillBaijiaDraft(
   webContents: WebContents,
-  title: string,
-  html: string,
+  document: ArticleDocument,
   coverPath: string,
   settings?: Partial<BaijiaSettings>,
 ): Promise<BaijiaDraftFillResult> {
@@ -583,8 +654,9 @@ export async function fillBaijiaDraft(
     throw new Error(`BAIJIA_EDITOR_STAGE: ${error instanceof Error ? error.message : String(error)}`);
   }
   let content: Omit<BaijiaDraftFillResult, 'coverUploaded' | 'aiDeclarationSelected'>;
+  const prepared = baijiaBodyWithImageSlots(document);
   try {
-    content = await fillContent(webContents, title, html);
+    content = await fillContent(webContents, document.title, renderArticleDocument(prepared.document, 'baijia').html);
   } catch (error) {
     throw new Error(`BAIJIA_CONTENT_STAGE: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -594,6 +666,7 @@ export async function fillBaijiaDraft(
   if (!content.formatVerification.preserved) {
     throw new Error(`BAIJIA_FORMAT_DEGRADED: 百家号编辑器未保留${content.formatVerification.degradedBlocks.join('、')}`);
   }
+  await uploadBodyImages(webContents, prepared.images, content);
   const resolvedSettings = baijiaSettingsSchema.parse({ ...defaultBaijiaSettings, ...(settings || {}) });
   const appliedSettings = await applyBaijiaSettings(webContents, resolvedSettings);
   let coverUploaded: boolean;

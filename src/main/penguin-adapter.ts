@@ -1,6 +1,8 @@
 import type { WebContents } from 'electron';
+import { renderArticleDocument, type ArticleDocument } from '../shared/article-document.js';
 import { contentMatchesExpected } from './content-verification.js';
 import { fillArticleCover, type ArticleCoverResult } from './article-cover.js';
+import { closePenguinBodyImageDialog, preparePenguinBodyImages, uploadPenguinBodyImages, verifyPenguinBodyImages } from './penguin-body-images.js';
 
 const PUBLISH_URL = 'https://om.qq.com/main/creation/article';
 const TITLE_SELECTORS = ['input[placeholder*="标题"]', 'textarea[placeholder*="标题"]', '.article-title input', '.title input', '[contenteditable="true"][data-placeholder*="标题"]'];
@@ -12,6 +14,7 @@ export interface PenguinDraftFillResult extends ArticleCoverResult {
   bodyVerificationSource: 'editor' | 'draft_cache' | 'page' | 'none';
   title: string;
   bodyTextLength: number;
+  bodyImagesUploaded: number;
   formatVerification: {
     expected: { headings: number; lists: number; quotes: number; dividers: number; images: number };
     actual: { headings: number; lists: number; quotes: number; dividers: number; images: number };
@@ -83,7 +86,7 @@ async function readContent(webContents: WebContents, title: string, html: string
     const contentMatchesExpected = ${contentMatchesExpected.toString()};
     const holder = document.createElement('div'); holder.innerHTML = ${JSON.stringify(html)};
     const expected = normalize(holder.innerText || holder.textContent || '');
-    const countStructure = (root) => ({ headings: root.querySelectorAll('h2,h3').length, lists: root.querySelectorAll('ul,ol').length, quotes: root.querySelectorAll('blockquote').length, dividers: root.querySelectorAll('hr').length, images: root.querySelectorAll('img').length });
+    const countStructure = (root) => ({ headings: root.querySelectorAll('h2,h3').length, lists: root.querySelectorAll('ul,ol').length, quotes: root.querySelectorAll('blockquote').length, dividers: root.querySelectorAll('hr').length, images: root.querySelectorAll('img[src]:not(.ProseMirror-separator)').length });
     const expectedStructure = countStructure(holder);
     const visible = (element) => element instanceof HTMLElement && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0;
     const titleElement = ${JSON.stringify(TITLE_SELECTORS)}.flatMap((selector) => [...document.querySelectorAll(selector)]).find(visible);
@@ -342,10 +345,19 @@ async function ensurePenguinDeclaration(webContents: WebContents): Promise<{ aiD
   throw new Error('PENGUIN_DECLARATION_NOT_APPLIED: AI辅助创作和无需标注均未能选择');
 }
 
-export async function fillPenguinDraft(webContents: WebContents, title: string, html: string, tags: string[], coverPath = ''): Promise<PenguinDraftFillResult> {
+export async function fillPenguinDraft(webContents: WebContents, document: ArticleDocument, tags: string[], coverPath = ''): Promise<PenguinDraftFillResult> {
   await ensurePenguinEditor(webContents);
-  const content = await fillContent(webContents, title, html);
-  if (!content.titleFilled || !content.bodyFilled) throw new Error(`PENGUIN_CONTENT_FILL_FAILED: title=${content.titleFilled}, body=${content.bodyFilled}`);
+  await closePenguinBodyImageDialog(webContents);
+  const prepared = preparePenguinBodyImages(document);
+  const rendered = renderArticleDocument(document, 'penguin');
+  const { title } = document;
+  const initial = await fillContent(webContents, title, prepared.images.length ? renderArticleDocument(prepared.document, 'penguin').html : rendered.html);
+  if (!initial.titleFilled || !initial.bodyFilled) throw new Error(`PENGUIN_CONTENT_FILL_FAILED: title=${initial.titleFilled}, body=${initial.bodyFilled}`);
+  const uploaded = await uploadPenguinBodyImages(webContents, prepared.images);
+  const content = uploaded.length ? await readContent(webContents, title, rendered.html) : initial;
+  if (!content.titleFilled || !content.bodyFilled || (uploaded.length > 0 && content.bodyVerificationSource !== 'editor')) {
+    throw new Error('PENGUIN_CONTENT_FILL_FAILED: 正文图片上传后未核对完整正文');
+  }
   if (!content.formatVerification.preserved) throw new Error(`PENGUIN_FORMAT_DEGRADED: 企鹅号编辑器未保留${content.formatVerification.degradedBlocks.join('、')}`);
   const tagState = await applyTags(webContents, tags);
   const declaration = await ensurePenguinDeclaration(webContents);
@@ -359,5 +371,6 @@ export async function fillPenguinDraft(webContents: WebContents, title: string, 
     return { publishButtonDetected, url: location.href };
   })()`);
   await delay(500);
-  return { ...content, ...cover, tagsRequested: tagState.requested, tagsApplied: tagState.applied, recommendedTagsDetected: tagState.recommended, ...declaration, ...finalState };
+  const bodyImagesUploaded = await verifyPenguinBodyImages(webContents, uploaded);
+  return { ...content, ...cover, bodyImagesUploaded, tagsRequested: tagState.requested, tagsApplied: tagState.applied, recommendedTagsDetected: tagState.recommended, ...declaration, ...finalState };
 }

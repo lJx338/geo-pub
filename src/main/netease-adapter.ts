@@ -1,8 +1,11 @@
-import { access } from 'node:fs/promises';
 import { clipboard, type WebContents } from 'electron';
 import { contentMatchesExpected } from './content-verification.js';
+import { renderArticleDocument, type ArticleDocument } from '../shared/article-document.js';
+import { prepareBodyImageSlots } from './body-image-file.js';
+import { neteaseBodyText, uploadNeteaseBodyImages, verifyNeteaseBodyImages } from './netease-body-images.js';
 
 const PUBLISH_URL = 'https://mp.163.com/subscribe_v4/index.html#/article-publish';
+const AI_DECLARATION_LABELS = ['含AI生成内容', '内容由AI生成'];
 
 export interface NeteaseDraftFillResult {
   titleFilled: boolean;
@@ -14,6 +17,7 @@ export interface NeteaseDraftFillResult {
     degradedBlocks: string[];
   };
   bodyImageInserted: boolean;
+  bodyImagesUploaded: number;
   autoCoverSelected: boolean;
   aiDeclarationFound: boolean;
   aiDeclarationSelected: boolean;
@@ -302,61 +306,35 @@ async function fillText(webContents: WebContents, title: string, html: string): 
     await setTitle();
     await delay(900);
   }
-  let verified = await webContents.executeJavaScript(`(() => {
-    const normalize=(v)=>String(v||'').replace(/\\u00a0/g,' ').replace(/\\s+/g,' ').trim();
-    const parser=document.createElement('div'); parser.innerHTML=${JSON.stringify(html)}; const expected=normalize(parser.innerText||parser.textContent||'');
-    const titleEl=document.querySelector('textarea.netease-textarea,textarea[placeholder*="标题"]');
-    const bodyEl=document.querySelector('.public-DraftEditor-content[contenteditable="true"]');
-    const actualTitle=titleEl instanceof HTMLTextAreaElement?normalize(titleEl.value):''; const actualBody=bodyEl instanceof HTMLElement?normalize([...bodyEl.querySelectorAll('[data-text="true"]')].map((node)=>String(node.textContent||'')).join('\\n')):'';
-    const compact=(value)=>normalize(value).replace(/[\\s\\-•·]/g,'');
-    const contentMatchesExpected=${contentMatchesExpected.toString()};
-    const count=(root,actual=false)=>({headings:root.querySelectorAll(actual?'h2,h3,h4,h5,h6':'h2,h3').length,lists:root.querySelectorAll('ul,ol').length,quotes:root.querySelectorAll('blockquote').length,dividers:root.querySelectorAll('hr').length,images:root.querySelectorAll('img').length});
-    const source=document.createElement('div'); source.innerHTML=${JSON.stringify(html)};
-    const expectedStructure=count(source); const actualStructure=bodyEl instanceof HTMLElement?count(bodyEl,true):{headings:0,lists:0,quotes:0,dividers:0,images:0};
-    const labels={headings:'小标题',lists:'列表',quotes:'引用',dividers:'分隔线',images:'正文图片'};
-    const degradedBlocks=Object.keys(expectedStructure).filter(key=>actualStructure[key]<expectedStructure[key]).map(key=>labels[key]);
-    return {titleFilled:actualTitle===normalize(${JSON.stringify(title)}),bodyFilled:Boolean(bodyEl)&&contentMatchesExpected(actualBody,expected),formatVerification:{expected:expectedStructure,actual:actualStructure,preserved:degradedBlocks.length===0,degradedBlocks}};
-  })()`);
+  let verified = await readNeteaseContent(webContents, title, html);
   for (let attempt = 0; (!verified.titleFilled || !verified.bodyFilled) && attempt < 2; attempt += 1) {
     if (!verified.bodyFilled) await setBody();
     if (!verified.titleFilled) await setTitle();
     await delay(1_200 + attempt * 600);
-    verified = await webContents.executeJavaScript(`(() => {
-      const normalize=(v)=>String(v||'').replace(/\\u00a0/g,' ').replace(/\\s+/g,' ').trim();
-      const parser=document.createElement('div'); parser.innerHTML=${JSON.stringify(html)}; const expected=normalize(parser.innerText||parser.textContent||'');
-      const titleEl=document.querySelector('textarea.netease-textarea,textarea[placeholder*="标题"]');
-      const bodyEl=document.querySelector('.public-DraftEditor-content[contenteditable="true"]');
-      const actualTitle=titleEl instanceof HTMLTextAreaElement?normalize(titleEl.value):''; const actualBody=bodyEl instanceof HTMLElement?normalize([...bodyEl.querySelectorAll('[data-text="true"]')].map((node)=>String(node.textContent||'')).join('\\n')):'';
-    const compact=(value)=>normalize(value).replace(/[\\s\\-•·]/g,'');
-      const contentMatchesExpected=${contentMatchesExpected.toString()};
-      const count=(root,actual=false)=>({headings:root.querySelectorAll(actual?'h2,h3,h4,h5,h6':'h2,h3').length,lists:root.querySelectorAll('ul,ol').length,quotes:root.querySelectorAll('blockquote').length,dividers:root.querySelectorAll('hr').length,images:root.querySelectorAll('img').length});
-      const source=document.createElement('div'); source.innerHTML=${JSON.stringify(html)};
-      const expectedStructure=count(source); const actualStructure=bodyEl instanceof HTMLElement?count(bodyEl,true):{headings:0,lists:0,quotes:0,dividers:0,images:0};
-      const labels={headings:'小标题',lists:'列表',quotes:'引用',dividers:'分隔线',images:'正文图片'};
-      const degradedBlocks=Object.keys(expectedStructure).filter(key=>actualStructure[key]<expectedStructure[key]).map(key=>labels[key]);
-      return {titleFilled:actualTitle===normalize(${JSON.stringify(title)}),bodyFilled:Boolean(bodyEl)&&expected.length>0&&contentMatchesExpected(actualBody,expected),formatVerification:{expected:expectedStructure,actual:actualStructure,preserved:degradedBlocks.length===0,degradedBlocks}};
-    })()`);
+    verified = await readNeteaseContent(webContents, title, html);
   }
   return verified;
 }
 
-async function setFileInput(webContents: WebContents, filePath: string): Promise<boolean> {
-  const debuggerApi = webContents.debugger; const attached = !debuggerApi.isAttached(); if (attached) debuggerApi.attach('1.3');
-  try {
-    // Querying the entire DOM tree can stall Chromium's compositor on large editor pages.
-    const doc = await debuggerApi.sendCommand('DOM.getDocument', { depth: 0, pierce: true }) as { root: { nodeId: number } };
-    const inputs = await debuggerApi.sendCommand('DOM.querySelectorAll', {
-      nodeId: doc.root.nodeId,
-      selector: '.ne-dialog input[type=file],[role=dialog] input[type=file],[class*=modal] input[type=file],input[type=file]',
-    }) as { nodeIds: number[] };
-    if (!inputs.nodeIds?.length) return false;
-    await debuggerApi.sendCommand('DOM.setFileInputFiles', { files: [filePath], nodeId: inputs.nodeIds.at(-1) });
-    return true;
-  } finally { if (attached && debuggerApi.isAttached()) debuggerApi.detach(); }
-}
-
-async function bodyImageCount(webContents: WebContents): Promise<number> {
-  return await webContents.executeJavaScript(`document.querySelectorAll('.public-DraftEditor-content .rich-editor-image-container img').length`);
+async function readNeteaseContent(webContents: WebContents, title: string, html: string): Promise<{
+  titleFilled: boolean;
+  bodyFilled: boolean;
+  formatVerification: NeteaseDraftFillResult['formatVerification'];
+}> {
+  return await webContents.executeJavaScript(`(() => {
+    const normalize=(v)=>String(v||'').replace(/\\u00a0/g,' ').replace(/\\s+/g,' ').trim();
+    const parser=document.createElement('div'); parser.innerHTML=${JSON.stringify(html)}; const expected=normalize(parser.innerText||parser.textContent||'');
+    const titleEl=document.querySelector('textarea.netease-textarea,textarea[placeholder*="标题"]');
+    const bodyEl=document.querySelector('.public-DraftEditor-content[contenteditable="true"]');
+    const getBodyText=${neteaseBodyText.toString()};
+    const actualTitle=titleEl instanceof HTMLTextAreaElement?normalize(titleEl.value):''; const actualBody=bodyEl instanceof HTMLElement?normalize(getBodyText(bodyEl)):'';
+    const contentMatchesExpected=${contentMatchesExpected.toString()};
+    const count=(root,actual=false)=>({headings:root.querySelectorAll(actual?'h2,h3,h4,h5,h6':'h2,h3').length,lists:root.querySelectorAll('ul,ol').length,quotes:root.querySelectorAll('blockquote').length,dividers:root.querySelectorAll('hr').length,images:root.querySelectorAll(actual?'.rich-editor-image-container img[src]':'img[src]').length});
+    const expectedStructure=count(parser); const actualStructure=bodyEl instanceof HTMLElement?count(bodyEl,true):{headings:0,lists:0,quotes:0,dividers:0,images:0};
+    const labels={headings:'小标题',lists:'列表',quotes:'引用',dividers:'分隔线',images:'正文图片'};
+    const degradedBlocks=Object.keys(expectedStructure).filter(key=>actualStructure[key]<expectedStructure[key]).map(key=>labels[key]);
+    return {titleFilled:actualTitle===normalize(${JSON.stringify(title)}),bodyFilled:Boolean(bodyEl)&&contentMatchesExpected(actualBody,expected),formatVerification:{expected:expectedStructure,actual:actualStructure,preserved:degradedBlocks.length===0,degradedBlocks}};
+  })()`);
 }
 
 async function clickDomSelector(webContents: WebContents, selector: string): Promise<boolean> {
@@ -416,46 +394,7 @@ async function clickVisibleText(webContents: WebContents, selectors: string, tex
   return true;
 }
 
-async function insertBodyImage(webContents: WebContents, filePath: string): Promise<boolean> {
-  if (!(await access(filePath).then(() => true).catch(() => false))) throw new Error(`COVER_NOT_FOUND: 找不到封面文件 ${filePath}`);
-  const step = async <T>(code: string, action: () => Promise<T>): Promise<T> => {
-    try { return await action(); } catch (error) { throw new Error(`${code}: ${error instanceof Error ? error.message : String(error)}`); }
-  };
-  const point = await step('NETEASE_IMAGE_TOOL_LOOKUP_FAILED', () => webContents.executeJavaScript(`(() => { const visible=${visibleScript()}; const e=[...document.querySelectorAll('button.rich-editor-panel-item')].find(e=>visible(e)&&e.querySelector('img[src*="icon_image"]')); if(!e)return null; e.scrollIntoView({block:'center'}); const r=e.getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+r.height/2}; })()`));
-  if (!point) return false;
-  webContents.sendInputEvent({ type:'mouseDown', x:Math.round(point.x), y:Math.round(point.y), button:'left', clickCount:1 });
-  webContents.sendInputEvent({ type:'mouseUp', x:Math.round(point.x), y:Math.round(point.y), button:'left', clickCount:1 });
-  await delay(900);
-  const applied = await step('NETEASE_IMAGE_FILE_SET_FAILED', () => setFileInput(webContents, filePath));
-  if (!applied) return false;
-  // Upload confirmation can take longer on Windows or when the platform
-  // resizes/transcodes the image. Keep polling the same editor instead of
-  // treating a transiently missing preview as a failed upload.
-  for (let i = 0; i < 60; i += 1) {
-    const ready = await step('NETEASE_IMAGE_CONFIRM_READY_FAILED', () => webContents.executeJavaScript(`(() => {
-      const button = document.querySelector('.ne-modal-footer button:last-child');
-      const text = String(button ? button.textContent : '').replace(/\\s+/g, '');
-      return button instanceof HTMLButtonElement && !button.disabled && text.startsWith('确定(') && text !== '确定(0)';
-    })()`));
-    if (ready) break;
-    await delay(400);
-  }
-  if (!await step('NETEASE_IMAGE_CONFIRM_CLICK_FAILED', () => clickDomSelector(webContents, '.ne-modal-footer button:last-child'))) return false;
-  for (let i=0;i<30;i+=1) {
-    await delay(700);
-    try {
-      const count = await bodyImageCount(webContents);
-      if (count >= 1) return true;
-    } catch (error) {
-      // Windows may replace the renderer context while the uploaded image is
-      // committed. Re-read the live editor instead of reporting permission loss.
-      if (!isTransientPageError(error)) throw new Error(`NETEASE_IMAGE_VERIFY_FAILED: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  return false;
-}
-
-async function applyOptions(webContents: WebContents): Promise<{ autoCoverSelected:boolean; aiDeclarationFound:boolean; aiDeclarationSelected:boolean }> {
+export async function applyNeteaseDraftOptions(webContents: WebContents): Promise<{ autoCoverSelected:boolean; aiDeclarationFound:boolean; aiDeclarationSelected:boolean }> {
   let autoCoverSelected = await webContents.executeJavaScript(`(() => { const input=document.querySelector('input[type="radio"][value="auto"]'); return input instanceof HTMLInputElement&&input.checked; })()`);
   if (!autoCoverSelected) {
     await clickDomSelector(webContents, 'input[type="radio"][value="auto"]');
@@ -474,14 +413,25 @@ async function applyOptions(webContents: WebContents): Promise<{ autoCoverSelect
     }
   }
   const dropdown = declaration.enabled && await clickVisibleText(webContents, 'button,[role="button"],div,span', '选择声明内容');
-  if (dropdown) await delay(500);
-  const optionClicked = dropdown && await clickVisibleText(webContents, '[role="option"],li,button,div,span', '内容由AI生成');
-  if (optionClicked) await delay(700);
-  const aiDeclarationSelected = await webContents.executeJavaScript(`(() => { const norm=(v)=>String(v||'').replace(/\\s+/g,' ').trim(); const toggle=document.querySelector('button.box-trigger.custom-switcher'); if(!(toggle instanceof HTMLElement))return false; return (toggle.getAttribute('value')==='true'||/active|checked|open/.test(String(toggle.className||'')))&&[...document.querySelectorAll('body *')].some(e=>norm(e.textContent)==='内容由AI生成'); })()`);
+  if (dropdown) {
+    await delay(500);
+    for (const label of AI_DECLARATION_LABELS) {
+      if (await clickVisibleText(webContents, '[role="option"]', label)) {
+        await delay(700);
+        break;
+      }
+    }
+  }
+  const aiDeclarationSelected = await webContents.executeJavaScript(`(() => {
+    const toggle = document.querySelector('button.box-trigger.custom-switcher');
+    const selected = toggle?.closest('.flex')?.querySelector('.ne-input-mask-content')?.textContent?.replace(/\\s+/g, '') || '';
+    return Boolean(toggle && (toggle.getAttribute('value') === 'true' || toggle.classList.contains('custom-switcher-active'))
+      && ${JSON.stringify(AI_DECLARATION_LABELS)}.includes(selected));
+  })()`);
   return { autoCoverSelected, aiDeclarationFound: Boolean(declaration.found), aiDeclarationSelected };
 }
 
-export async function fillNeteaseDraft(webContents: WebContents, title: string, html: string, coverPath: string): Promise<NeteaseDraftFillResult> {
+export async function fillNeteaseDraft(webContents: WebContents, document: ArticleDocument, coverPath: string): Promise<NeteaseDraftFillResult> {
   const runStage = async <T>(code: string, action: () => Promise<T>): Promise<T> => {
     try {
       return await action();
@@ -491,13 +441,20 @@ export async function fillNeteaseDraft(webContents: WebContents, title: string, 
     }
   };
   await runStage('NETEASE_EDITOR_FAILED', () => ensureEditor(webContents));
-  const content = await runStage('NETEASE_TEXT_FILL_FAILED', () => fillText(webContents, title, html));
-  if (!content.titleFilled || !content.bodyFilled) throw new Error(`NETEASE_CONTENT_FILL_FAILED: title=${content.titleFilled}, body=${content.bodyFilled}`);
+  const { title } = document;
+  const prepared = prepareBodyImageSlots(document);
+  const rendered = renderArticleDocument(document, 'netease');
+  const initial = await runStage('NETEASE_TEXT_FILL_FAILED', () => fillText(webContents, title, prepared.images.length
+    ? renderArticleDocument(prepared.document, 'netease').html : rendered.html));
+  if (!initial.titleFilled || !initial.bodyFilled) throw new Error(`NETEASE_CONTENT_FILL_FAILED: title=${initial.titleFilled}, body=${initial.bodyFilled}`);
+  if (!initial.formatVerification.preserved) throw new Error(`NETEASE_FORMAT_DEGRADED: 网易号编辑器未保留${initial.formatVerification.degradedBlocks.join('、')}`);
+  const uploaded = await uploadNeteaseBodyImages(webContents, prepared.images, coverPath);
+  const content = await readNeteaseContent(webContents, title, rendered.html);
+  if (!content.titleFilled || !content.bodyFilled) throw new Error('NETEASE_CONTENT_FILL_FAILED: 图片上传后未确认正文完整');
   if (!content.formatVerification.preserved) throw new Error(`NETEASE_FORMAT_DEGRADED: 网易号编辑器未保留${content.formatVerification.degradedBlocks.join('、')}`);
-  const bodyImageInserted = await runStage('NETEASE_IMAGE_FLOW_FAILED', () => insertBodyImage(webContents, coverPath));
-  if (!bodyImageInserted) throw new Error('NETEASE_BODY_IMAGE_FAILED: 正文图片上传或确认未完成');
-  const options = await runStage('NETEASE_OPTIONS_FAILED', () => applyOptions(webContents));
+  const options = await runStage('NETEASE_OPTIONS_FAILED', () => applyNeteaseDraftOptions(webContents));
   const publishButtonDetected = await runStage('NETEASE_PUBLISH_BUTTON_CHECK_FAILED', () => webContents.executeJavaScript(`(() => { const button=document.querySelector('button.primary_button'); return button instanceof HTMLButtonElement&&!button.disabled&&!button.hasAttribute('disabled'); })()`));
   await delay(500);
-  return { ...content, bodyImageInserted, ...options, publishButtonDetected, url: webContents.getURL() };
+  const bodyImagesUploaded = await verifyNeteaseBodyImages(webContents, uploaded);
+  return { ...content, bodyImageInserted: bodyImagesUploaded > 0, bodyImagesUploaded, ...options, publishButtonDetected, url: webContents.getURL() };
 }

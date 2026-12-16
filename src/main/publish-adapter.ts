@@ -2,9 +2,12 @@ import type { WebContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import type { Platform as AnyPlatform } from '../shared/protocol.js';
 import { clickZhihuPublishControl, type ZhihuPublishClick } from './zhihu-publish-controls.js';
+import { readZhihuBodyImageCount, zhihuDraftBodyText } from './zhihu-body-images.js';
+import { neteaseBodyText, readNeteaseBodyImageCount } from './netease-body-images.js';
 import { clickToutiaoPublishControl, inspectToutiaoPublishControls, type ToutiaoPublishControls } from './toutiao-publish-controls.js';
 import { describeToutiaoContentMismatch, verifyToutiaoContent } from './toutiao-adapter.js';
 import type { ToutiaoContentDiagnostic } from './toutiao-content-diagnostics.js';
+import { inspectPenguinPublishControls, inspectPenguinReceipt } from './penguin-publish-controls.js';
 
 // WeChat uses the official draft API and never enters browser publication.
 type Platform = Exclude<AnyPlatform, 'wechat' | 'lieju' | 'douyin'>;
@@ -50,7 +53,7 @@ const normalizeContent = (value: string): string => value.replace(/\u00a0/g, ' '
 const compactContent = (value: string): string => normalizeContent(value).replace(/[\s\u200b-\u200d\ufeff]/g, '');
 const compactTitle = (value: string): string => compactContent(value).toLocaleLowerCase();
 const TOUTIAO_ARTICLES_URL = 'https://mp.toutiao.com/profile_v4/graphic/articles';
-const PENGUIN_ARTICLES_URL = 'https://om.qq.com/article/articleManage';
+const PENGUIN_ARTICLES_URL = 'https://om.qq.com/main/management/articleManage';
 
 export function draftContentMatches(expectedTitle: string, expectedBody: string, actual: DraftContentState): boolean {
   const normalizedExpectedBody = compactContent(expectedBody);
@@ -133,9 +136,11 @@ async function verifyDraftContent(
   platform: 'baijia' | 'netease' | 'zhihu',
   title: string,
   html: string,
-): Promise<{ matches: boolean; actual: DraftContentState; expectedBodyLength: number }> {
+): Promise<{ matches: boolean; actual: DraftContentState; expectedBodyLength: number; expectedImages: number }> {
   const content = await webContents.executeJavaScript(`(() => {
     const normalize = (value) => String(value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
+    const readZhihuBodyText = ${zhihuDraftBodyText.toString()};
+    const readNeteaseBodyText = ${neteaseBodyText.toString()};
     const parser = document.createElement('div'); parser.innerHTML = ${JSON.stringify(html)};
     const expectedBody = normalize(parser.innerText || parser.textContent || '');
     const platform = ${JSON.stringify(platform)};
@@ -145,7 +150,8 @@ async function verifyDraftContent(
       const titleElement = document.querySelector('textarea.netease-textarea,textarea[placeholder*="标题"]');
       const bodyElement = document.querySelector('.public-DraftEditor-content[contenteditable="true"]');
       title = titleElement instanceof HTMLTextAreaElement ? titleElement.value : '';
-      body = bodyElement instanceof HTMLElement ? bodyElement.innerText || bodyElement.textContent || '' : '';
+      const readBodyText = platform === 'zhihu' ? readZhihuBodyText : readNeteaseBodyText;
+      body = bodyElement instanceof HTMLElement ? readBodyText(bodyElement) : '';
     } else if (platform === 'baijia') {
       const visible = (element) => element instanceof HTMLElement && (() => { const rect = element.getBoundingClientRect(); const style = getComputedStyle(element); return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden'; })();
       const titleElement = [...document.querySelectorAll('[contenteditable="true"],input,textarea')]
@@ -155,11 +161,19 @@ async function verifyDraftContent(
         ? titleElement.value : titleElement instanceof HTMLElement ? titleElement.innerText || titleElement.textContent || '' : '';
       const editor = window.UE_V2?.instants?.ueditorInstant0;
       const iframe = [...document.querySelectorAll('iframe')].find((element) => element instanceof HTMLIFrameElement && visible(element) && element.contentDocument?.body);
-      body = typeof editor?.getContentTxt === 'function' ? editor.getContentTxt() : iframe instanceof HTMLIFrameElement ? iframe.contentDocument?.body?.innerText || iframe.contentDocument?.body?.textContent || '' : '';
+      if (typeof editor?.getContent === 'function') {
+        // Baijia's live DOM includes image controls such as 编辑 and 搜图.
+        // The editor removes these controls from its serialized article.
+        const output = document.createElement('div');
+        output.innerHTML = editor.getContent();
+        body = output.textContent || '';
+      } else {
+        body = typeof editor?.getContentTxt === 'function' ? editor.getContentTxt() : iframe?.contentDocument?.body?.innerText || iframe?.contentDocument?.body?.textContent || '';
+      }
     }
-    return { title: normalize(title), body: normalize(body), expectedBody, expectedBodyLength: expectedBody.length };
+    return { title: normalize(title), body: normalize(body), expectedBody, expectedBodyLength: expectedBody.length, expectedImages: parser.querySelectorAll('img').length };
   })()`);
-  return { matches: draftContentMatches(title, content.expectedBody, content), actual: content, expectedBodyLength: content.expectedBodyLength };
+  return { matches: draftContentMatches(title, content.expectedBody, content), actual: content, expectedBodyLength: content.expectedBodyLength, expectedImages: content.expectedImages };
 }
 
 async function clickVisible(
@@ -373,35 +387,6 @@ function isPenguinManagementPage(state: PageState): boolean {
     || (!url.includes('/creation/article') && /作品管理|内容管理/.test(`${state.pageTitle} ${state.text}`));
 }
 
-async function reconcilePenguinPublishedArticle(webContents: WebContents, title: string): Promise<ReconciliationResult> {
-  let last: PageState | null = null;
-  try {
-    const current = await pageStateWithRetry(webContents);
-    last = current;
-    if (isPublishSuccess('penguin', current, title)) return { match: current, last };
-
-    if (!isPenguinManagementPage(current)) {
-      await webContents.loadURL(PENGUIN_ARTICLES_URL);
-    } else {
-      webContents.reload();
-    }
-  } catch (error) {
-    if (!isTransientPageReadError(error)) return { match: null, last };
-  }
-
-  for (let attempt = 0; attempt < 30; attempt += 1) {
-    await delay(attempt === 0 ? 1500 : 1000);
-    try {
-      const state = await pageStateWithRetry(webContents);
-      last = state;
-      if (isPublishSuccess('penguin', state, title)) return { match: state, last };
-    } catch (error) {
-      if (!isTransientPageReadError(error)) return { match: null, last };
-    }
-  }
-  return { match: null, last };
-}
-
 export function isPublishSuccess(platform: Platform, state: PageState, title: string): boolean {
   const hasTitle = compactTitle(state.text).includes(compactTitle(title));
   // Penguin's content-management list briefly labels a newly accepted article
@@ -458,7 +443,9 @@ async function blocker(webContents: WebContents, state: PageState): Promise<stri
   })()`);
 }
 
-export async function publishFilledDraft(webContents: WebContents, platform: Platform, title: string, html = ''): Promise<PublishResult> {
+export async function publishFilledDraft(webContents: WebContents, platform: Platform, title: string, html = '', options: {
+  deadline?: number; penguinImageAiDeclaration?: 'all' | 'none';
+} = {}): Promise<PublishResult> {
   let contentMismatch: string | undefined;
   let toutiaoContent: ToutiaoContentDiagnostic | undefined;
   if (html && platform === 'toutiao') {
@@ -470,6 +457,13 @@ export async function publishFilledDraft(webContents: WebContents, platform: Pla
   } else if (html && (platform === 'baijia' || platform === 'netease' || platform === 'zhihu')) {
     const verification = await verifyDraftContent(webContents, platform, title, html);
     if (!verification.matches) contentMismatch = `标题=${normalizeContent(verification.actual.title) === normalizeContent(title)}，正文长度=${verification.actual.body.length}/${verification.expectedBodyLength}`;
+    else if (platform === 'zhihu' && verification.expectedImages) {
+      const count = await readZhihuBodyImageCount(webContents, '.public-DraftEditor-content[contenteditable="true"]');
+      if (count !== verification.expectedImages) contentMismatch = `正文图片=${count}/${verification.expectedImages}`;
+    } else if (platform === 'netease' && verification.expectedImages) {
+      const count = await readNeteaseBodyImageCount(webContents);
+      if (count !== verification.expectedImages) contentMismatch = `正文图片=${count}/${verification.expectedImages}`;
+    }
   }
   if (contentMismatch) {
     const state = await pageStateWithRetry(webContents);
@@ -481,6 +475,7 @@ export async function publishFilledDraft(webContents: WebContents, platform: Pla
     };
   }
   if (platform === 'zhihu') return await publishZhihuDraft(webContents, title);
+  if (platform === 'penguin') return await publishPenguinDraft(webContents, title, options.penguinImageAiDeclaration, options.deadline);
   const config = primaryConfig[platform];
   const primaryClicked = platform === 'toutiao'
     ? await clickVisibleDom(webContents, config.texts, config.excludes, config.selector || 'button,[role="button"],li')
@@ -547,15 +542,76 @@ export async function publishFilledDraft(webContents: WebContents, platform: Pla
   const message = platform === 'netease'
     ? `网易号发布结果未确认（检测已观察=${neteasePreflightObserved}，第二阶段点击=${neteaseSecondPublishClicked}），已停止操作，禁止自动重发`
     : '点击发布后未检测到明确成功结果，已停止操作，禁止自动重发';
-  if (platform === 'penguin') {
-    const reconciliation = await reconcilePenguinPublishedArticle(webContents, title);
-    if (reconciliation.match) {
-      return { status: 'success', platform, title, stage: 'management_reconcile', message: '已在企鹅号作品管理页核验发布结果', url: reconciliation.match.url, pageText: reconciliation.match.text.slice(0, 1000), primaryClicked, confirmationClicked };
-    }
-    const evidenceState = reconciliation.last ?? state;
-    return { status: 'result_uncertain', platform, title, stage: 'result_check', message: '已复核企鹅号作品管理页，但暂未找到匹配文章，停止自动重试', url: evidenceState.url, pageText: evidenceState.text.slice(0, 1000), primaryClicked, confirmationClicked };
-  }
   return { status: 'result_uncertain', platform, title, stage: 'result_check', message, url: state.url, pageText: state.text.slice(0, 1000), primaryClicked, confirmationClicked };
+}
+
+async function publishPenguinDraft(webContents: WebContents, title: string, declaration?: 'all' | 'none', deadline = Date.now() + 90_000): Promise<PublishResult> {
+  let state = await pageStateWithRetry(webContents);
+  let primaryClicked = false, confirmationClicked = false, aiClicked = false, regularClicked = false, resumedAfterDeclaration = false;
+  const result = (status: PublishResult['status'], stage: string, message: string): PublishResult => ({
+    status, platform: 'penguin', title, stage, message, url: state.url, pageText: state.text.slice(0, 1000), primaryClicked, confirmationClicked,
+  });
+  const controls = (phase: 'primary' | 'observe') => webContents.executeJavaScript(
+    `(${inspectPenguinPublishControls.toString()})(${JSON.stringify(title)},${JSON.stringify(phase)},${JSON.stringify(declaration ?? null)})`, true,
+  ) as Promise<ReturnType<typeof inspectPenguinPublishControls>>;
+  const receipt = () => webContents.executeJavaScript(`(${inspectPenguinReceipt.toString()})(${JSON.stringify(title)})`) as Promise<string | null>;
+  const click = ({ x, y }: { x: number; y: number }) => {
+    webContents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+    webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+  };
+  const first = await controls('primary');
+  if (!first.point) return result('action_required', 'publish_click', first.error || '未能确认当前稿件的主发布按钮可点击');
+  click(first.point);
+  primaryClicked = true;
+
+  const editorDeadline = Math.min(deadline - 12_000, Date.now() + 55_000);
+  while (Date.now() < editorDeadline) {
+    await delay(350);
+    try {
+      state = await pageStateWithRetry(webContents);
+      const status = await receipt();
+      if (status) return result(/失败|未通过/.test(status) ? 'action_required' : 'success', 'management_reconcile', `企鹅号内容管理显示该篇作品：${status}`);
+      const current = await controls('observe');
+      if (current.security) return result('action_required', 'publish_blocked', '企鹅号要求完成安全验证');
+      if (current.error) return result('action_required', 'publish_blocked', `企鹅号提示：${current.error}`);
+      if (current.success) return result('success', 'publish_receipt', current.success);
+      if (current.waitingForDeclaration) return result('action_required', 'ai_declaration', '企鹅号要求确认图片素材是否由 AI 生成，请按实际来源声明');
+      if (current.point && (current.aiDialog ? !aiClicked : !regularClicked)) {
+        click(current.point);
+        if (current.aiDialog) aiClicked = true;
+        else regularClicked = true;
+        confirmationClicked = true;
+      } else if (aiClicked && !current.aiDialog && !resumedAfterDeclaration && !regularClicked) {
+        // The resource declaration exits the platform's publish handler.
+        // Once it closes, the same editor needs one new activation to continue.
+        const resume = await controls('primary');
+        if (resume.point) {
+          resumedAfterDeclaration = true;
+          click(resume.point);
+        }
+      }
+    } catch (error) {
+      if (!isTransientPageReadError(error)) throw error;
+    }
+  }
+  if ((await controls('observe').catch(() => null))?.aiDialog && !aiClicked) {
+    return result('action_required', 'ai_declaration', '企鹅号图片 AI 声明尚未确认');
+  }
+  if (Date.now() < deadline && !isPenguinManagementPage(state)) {
+    // The old route redirects to the video asset manager on the current site.
+    void webContents.loadURL(PENGUIN_ARTICLES_URL).catch(() => undefined);
+  }
+  while (Date.now() < deadline) {
+    await delay(650);
+    try {
+      state = await pageStateWithRetry(webContents);
+      const status = await receipt();
+      if (status) return result(/失败|未通过/.test(status) ? 'action_required' : 'success', 'management_reconcile', `企鹅号内容管理显示该篇作品：${status}`);
+    } catch (error) {
+      if (!isTransientPageReadError(error)) throw error;
+    }
+  }
+  return result('result_uncertain', 'result_check', '已检查企鹅号内容管理，未找到该篇作品的发布回执，禁止自动重发');
 }
 
 async function publishZhihuDraft(webContents: WebContents, title: string): Promise<PublishResult> {

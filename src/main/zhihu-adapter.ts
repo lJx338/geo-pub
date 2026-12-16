@@ -1,6 +1,7 @@
 import type { WebContents } from 'electron';
 import { fillZhihuTopics, type ZhihuTopicsResult } from './zhihu-topics.js';
 import { fillArticleCover, type ArticleCoverResult } from './article-cover.js';
+import { closeZhihuBodyImageDialog, insertZhihuBodyImage, verifyZhihuBodyImages, zhihuDraftBodyText } from './zhihu-body-images.js';
 
 const PUBLISH_URL = 'https://zhuanlan.zhihu.com/write';
 const TITLE_SELECTOR = 'textarea[placeholder*="请输入标题"]';
@@ -16,6 +17,7 @@ export interface ZhihuDraftFillResult extends ZhihuTopicsResult, ArticleCoverRes
   draftStateVerified: boolean;
   draftVerificationSource: ZhihuDraftVerificationSource;
   formatVerification: FormatVerification;
+  bodyImagesUploaded: number;
   publishSettingsOpened: boolean;
   aiDeclarationFound: boolean;
   aiDeclarationSelected: boolean;
@@ -51,6 +53,7 @@ type ZhihuInputBlock =
   | { type: 'heading'; text: string; level: 2 | 3 }
   | { type: 'list'; items: string[]; ordered: boolean }
   | { type: 'quote'; text: string }
+  | { type: 'image'; source: string }
   | { type: 'divider' };
 
 function delay(ms: number): Promise<void> {
@@ -186,7 +189,8 @@ async function waitForEditorEmpty(webContents: WebContents, timeoutMs = 12_000):
   while (Date.now() < deadline) {
     const empty = await webContents.executeJavaScript(`(() => {
       const body = document.querySelector(${JSON.stringify(BODY_SELECTOR)});
-      return body instanceof HTMLElement && !String(body.innerText || body.textContent || '').replace(/[\\u200b-\\u200d\\ufeff]/g, '').trim();
+      return body instanceof HTMLElement && !body.querySelector('img,hr,video,audio,iframe')
+        && !String(body.innerText || body.textContent || '').replace(/[\\u200b-\\u200d\\ufeff]/g, '').trim();
     })()`);
     stableSamples = empty ? stableSamples + 1 : 0;
     if (stableSamples >= 3) return;
@@ -384,6 +388,7 @@ async function fillContent(webContents: WebContents, title: string, html: string
   draftStateVerified: boolean;
   draftVerificationSource: ZhihuDraftVerificationSource;
   formatVerification: FormatVerification;
+  images: Awaited<ReturnType<typeof insertZhihuBodyImage>>[];
 }> {
   const prepared = await webContents.executeJavaScript(`(() => {
     const normalize = ${normalizeZhihuEditorText.toString()};
@@ -404,6 +409,8 @@ async function fillContent(webContents: WebContents, title: string, html: string
     const blocks = [...parser.children].flatMap((element) => {
       const tag = element.tagName.toLowerCase();
       const text = normalize(element.innerText || element.textContent || '');
+      const images = [...element.querySelectorAll('img[src]')].map(image => ({ type: 'image', source: image.getAttribute('src') }));
+      if (images.length) return images;
       if (tag === 'p') return text ? [{ type: 'paragraph', text }] : [];
       if (tag === 'h2' || tag === 'h3') return text ? [{ type: 'heading', text, level: Number(tag.slice(1)) }] : [];
       if (tag === 'ul' || tag === 'ol') return [{ type: 'list', ordered: tag === 'ol', items: [...element.querySelectorAll(':scope > li')].map((item) => normalize(item.innerText || item.textContent || '')).filter(Boolean) }];
@@ -426,13 +433,15 @@ async function fillContent(webContents: WebContents, title: string, html: string
     return { ready: true, expected, requestedBody, blocks };
   })()`);
   if (!prepared.ready) {
-    return { titleFilled: false, bodyFilled: false, title: '', bodyTextLength: 0, bodyExpectedLength: prepared.requestedBody?.length || 0, draftWordCount: 0, draftStateVerified: false, draftVerificationSource: 'none', formatVerification: { expected: prepared.expected || { headings: 0, lists: 0, quotes: 0, dividers: 0, images: 0 }, actual: { headings: 0, lists: 0, quotes: 0, dividers: 0, images: 0 }, preserved: false, degradedBlocks: ['编辑器'] } };
+    return { titleFilled: false, bodyFilled: false, title: '', bodyTextLength: 0, bodyExpectedLength: prepared.requestedBody?.length || 0, draftWordCount: 0, draftStateVerified: false, draftVerificationSource: 'none', images: [], formatVerification: { expected: prepared.expected || { headings: 0, lists: 0, quotes: 0, dividers: 0, images: 0 }, actual: { headings: 0, lists: 0, quotes: 0, dividers: 0, images: 0 }, preserved: false, degradedBlocks: ['编辑器'] } };
   }
 
   const debuggerApi = webContents.debugger;
   const attachedHere = !debuggerApi.isAttached();
+  const images: Awaited<ReturnType<typeof insertZhihuBodyImage>>[] = [];
   try {
     if (attachedHere) debuggerApi.attach('1.3');
+    await closeZhihuBodyImageDialog(webContents, BODY_SELECTOR);
     await clearZhihuEditor(webContents);
     const enter = async () => {
       await ensureZhihuEditorInputFocus(webContents);
@@ -470,13 +479,16 @@ async function fillContent(webContents: WebContents, title: string, html: string
         } else if (block.type === 'divider') {
           if (!await clickEditorControl(webContents, ['分割线', '分隔线'])) await insert('---');
           await enter();
+        } else if (block.type === 'image') {
+          images.push(await insertZhihuBodyImage(webContents, BODY_SELECTOR, block.source, images, prepared.expected.images));
+          await ensureZhihuEditorInputFocus(webContents);
         } else {
           await insert(block.text);
           if (index < blocks.length - 1) await enter();
         }
       } catch (error) {
         if (error instanceof Error && /^ZHIHU_EDITOR_(?:COMMIT_TIMEOUT|FOCUS_LOST):/.test(error.message)) {
-          const labels = { paragraph: '段落', heading: '小标题', list: '列表', quote: '引用', divider: '分隔线' };
+          const labels = { paragraph: '段落', heading: '小标题', list: '列表', quote: '引用', divider: '分隔线', image: '图片' };
           error.message = error.message.replace(/^([^:]+):\s*/, `$1: 正文第 ${index + 1} 块（${labels[block.type]}）：`);
         }
         throw error;
@@ -493,17 +505,16 @@ async function fillContent(webContents: WebContents, title: string, html: string
     await delay(500 + attempt * 150);
     result = await webContents.executeJavaScript(`(() => {
       const normalize = ${normalizeZhihuEditorText.toString()};
+      const readText = ${zhihuDraftBodyText.toString()};
       const compact = (value) => normalize(value).replace(/[\\s\\-•·]/g, '');
       const requestedTitle = ${JSON.stringify(title)};
-      const parser = document.createElement('div');
-      parser.innerHTML = ${JSON.stringify(html)};
-      const requestedBody = normalize(parser.innerText || parser.textContent || '');
+      const requestedBody = ${JSON.stringify(prepared.requestedBody)};
       const count = (root) => ({ headings: root.querySelectorAll('h2,h3').length, lists: root.querySelectorAll('ul,ol').length, quotes: root.querySelectorAll('blockquote').length, dividers: root.querySelectorAll('hr').length, images: root.querySelectorAll('img').length });
-      const expected = count(parser);
+      const expected = ${JSON.stringify(prepared.expected)};
       const titleElement = document.querySelector(${JSON.stringify(TITLE_SELECTOR)});
       const bodyElement = document.querySelector(${JSON.stringify(BODY_SELECTOR)});
       const actualTitle = titleElement instanceof HTMLTextAreaElement ? normalize(titleElement.value) : '';
-      const actualBody = bodyElement instanceof HTMLElement ? normalize(bodyElement.innerText || bodyElement.textContent || '') : '';
+      const actualBody = bodyElement instanceof HTMLElement ? normalize(readText(bodyElement)) : '';
       const actual = bodyElement instanceof HTMLElement ? count(bodyElement) : { headings: 0, lists: 0, quotes: 0, dividers: 0, images: 0 };
       const pageText = normalize(document.body?.innerText || '');
       const wordCount = Number(pageText.match(/字数[：:]\\s*(\\d+)/)?.[1] || 0);
@@ -532,13 +543,13 @@ async function fillContent(webContents: WebContents, title: string, html: string
         wordCount: result.draftWordCount,
         expectedTextLength: result.bodyExpectedLength,
       });
-      return { ...result, draftStateVerified: verification.verified, draftVerificationSource: verification.source };
+      return { ...result, images, draftStateVerified: verification.verified, draftVerificationSource: verification.source };
     }
   }
   result.bodyFilled = false;
   result.draftStateVerified = false;
   result.draftVerificationSource = 'none';
-  return result;
+  return { ...result, images };
 }
 
 async function openPublishSettings(webContents: WebContents): Promise<boolean> {
@@ -687,7 +698,7 @@ export async function fillZhihuDraft(
   coverPath = '',
 ): Promise<ZhihuDraftFillResult> {
   await ensureZhihuEditor(webContents);
-  const content = await fillContent(webContents, title, html);
+  const { images, ...content } = await fillContent(webContents, title, html);
   if (!content.titleFilled || !content.bodyFilled) {
     throw new Error(`ZHIHU_CONTENT_FILL_FAILED: title=${content.titleFilled}, body=${content.bodyFilled}, expectedLength=${content.bodyExpectedLength}, actualLength=${content.bodyTextLength}, draftWordCount=${content.draftWordCount}`);
   }
@@ -738,8 +749,13 @@ export async function fillZhihuDraft(
   })()`);
   // 知乎声明下拉框会在 React 状态提交后再绘制，等待稳定后再由调用方采集证据截图。
   await delay(1_500);
+  const bodyImagesUploaded = await verifyZhihuBodyImages(webContents, BODY_SELECTOR, images);
+  if (bodyImagesUploaded !== content.formatVerification.expected.images) {
+    throw new Error('ZHIHU_BODY_IMAGE_VERIFY_FAILED: 知乎正文插图数量和原稿不符，已停止发布');
+  }
   return {
     ...content,
+    bodyImagesUploaded,
     ...topics,
     ...cover,
     publishSettingsOpened,

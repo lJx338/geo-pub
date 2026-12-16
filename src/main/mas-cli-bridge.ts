@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { replaceFile } from './file-replacement.js';
 import { persistSandboxFile } from './sandbox-imports.js';
+import { NETEASE_DRAFT_TIMEOUT_MS } from '../shared/distribution-requirements.js';
 
 const MAX_BODY = 96 * 1024 * 1024;
 const MAX_OUTPUT = 10 * 1024 * 1024;
@@ -100,7 +101,8 @@ export class MasCliBridge {
       if (this.active.size >= 4) { request.resume(); respond(429, { error: 'CLI is busy; wait for running commands' }); return; }
       const controller = new AbortController();
       this.active.add(controller);
-      const timer = setTimeout(() => { controller.abort(); response.destroy(); }, 300_000);
+      const cancel = () => { controller.abort(); response.destroy(); };
+      let timer = setTimeout(cancel, 300_000);
       response.once('close', () => controller.abort());
       try {
         let length = 0;
@@ -112,6 +114,11 @@ export class MasCliBridge {
         }
         const prepared = await prepareBridgeInput(JSON.parse(Buffer.concat(chunks).toString('utf8')), this.options.dataDir);
         controller.signal.throwIfAborted();
+        if (['fill', 'publish'].includes(prepared.args[0] ?? '')) {
+          // The CLI still enforces the limit for the selected platform.
+          clearTimeout(timer);
+          timer = setTimeout(cancel, NETEASE_DRAFT_TIMEOUT_MS + 75_000);
+        }
         const result = await this.execute(prepared.args, prepared.stdin, controller.signal);
         respond(200, result);
       } catch (error) {

@@ -1,4 +1,5 @@
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 import type { WebContents } from 'electron';
@@ -24,17 +25,29 @@ const editorLookup = `
 const bodyInspection = `
   const normalize = (value) => value.replace(/\\s+/g, ' ').trim();
   const compact = (value) => value.normalize('NFC').replace(/[\\s\\u200b-\\u200d\\ufeff]/g, '');
+  const editorImages = (root) => {
+    const cards = new Set();
+    return [...root.querySelectorAll('img[src]')].filter(image => {
+      if (!visible(image)) return false;
+      const card = image.closest('.pgc-image') || image;
+      if (cards.has(card)) return false;
+      cards.add(card);
+      return true;
+    });
+  };
   const readBody = (root) => {
     const structure = { headings: 0, lists: 0, quotes: 0, dividers: 0, images: 0 };
     const blockTypes = { H1: 'headings', H2: 'headings', H3: 'headings', UL: 'lists', OL: 'lists', BLOCKQUOTE: 'quotes', HR: 'dividers', IMG: 'images' };
     const rendered = Boolean(root?.isConnected);
     const parts = [];
     if (root) {
+      const images = rendered ? new Set(editorImages(root)) : null;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
           const element = node instanceof Element ? node : node.parentElement;
           if (node instanceof Element && node.matches('.ProseMirror-widget,script,style,template')) return NodeFilter.FILTER_REJECT;
           if (!rendered) return NodeFilter.FILTER_ACCEPT;
+          if (node instanceof Element && node.matches('.pgc-image .editor-image-menu')) return NodeFilter.FILTER_REJECT;
           const style = getComputedStyle(element);
           if (style.display === 'none' || style.contentVisibility === 'hidden' || style.opacity === '0') return NodeFilter.FILTER_REJECT;
           return style.visibility === 'visible' ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
@@ -43,7 +56,7 @@ const bodyInspection = `
       while (walker.nextNode()) {
         const node = walker.currentNode;
         if (node.nodeType === Node.TEXT_NODE) parts.push(node.data);
-        else if (Object.hasOwn(blockTypes, node.tagName)) structure[blockTypes[node.tagName]]++;
+        else if (Object.hasOwn(blockTypes, node.tagName) && (node.tagName !== 'IMG' || !images || images.has(node))) structure[blockTypes[node.tagName]]++;
       }
     }
     const text = parts.join('');
@@ -75,6 +88,7 @@ export interface DraftFillResult {
     degradedBlocks: string[];
   };
   coverUploaded: boolean;
+  bodyImagesUploaded: number;
   noAdsSelected: boolean | null;
   aiDeclarationSelected: boolean;
   draftSaveState: 'saved' | 'saving' | 'failed' | 'unknown';
@@ -350,7 +364,7 @@ async function hasCoverAsset(webContents: WebContents): Promise<boolean> {
   })()`);
 }
 
-async function setFileInput(webContents: WebContents, selector: string, filePath: string): Promise<void> {
+async function setFileInput(webContents: WebContents, selector: string, filePath: string, dispatchFallbackEvents = true): Promise<void> {
   const debuggerApi = webContents.debugger;
   const attachedHere = !debuggerApi.isAttached();
   if (attachedHere) debuggerApi.attach('1.3');
@@ -362,9 +376,8 @@ async function setFileInput(webContents: WebContents, selector: string, filePath
     }) as { nodeId: number };
     if (!query.nodeId) throw new Error('TOUTIAO_COVER_FILE_INPUT_NOT_FOUND');
     await debuggerApi.sendCommand('DOM.setFileInputFiles', { files: [filePath], nodeId: query.nodeId });
-    // Electron's CDP command sets the FileList, but some Toutiao builds only
-    // start their upload request after the framework receives its normal DOM
-    // events. Dispatch both events on the exact input that received the file.
+    if (!dispatchFallbackEvents) return;
+    // Keep the existing fallback for cover upload builds that need a manual event.
     await webContents.executeJavaScript(`(() => {
       const input = document.querySelector(${JSON.stringify(selector)});
       // Toutiao can replace the input immediately after CDP selects the file.
@@ -431,10 +444,11 @@ async function inspectToutiaoCoverUpload(webContents: WebContents): Promise<Tout
     })();
     const localUpload = [...document.querySelectorAll('button,[role="button"]')]
       .filter(visible).find((element) => normalize(element.textContent) === '本地上传');
-    let root = localUpload instanceof HTMLElement ? localUpload.parentElement : null;
+    const confirmById = document.querySelector('[data-e2e="imageUploadConfirm-btn"]');
+    let root = visible(confirmById) ? confirmById.parentElement : localUpload?.parentElement;
     for (let depth = 0; root && depth < 18; depth += 1, root = root.parentElement) {
       const text = normalize(root.textContent);
-      if (text.includes('上传图片') && (text.includes('本地上传') || text.includes('已上传'))) break;
+      if (text.includes('上传图片') && (text.includes('本地上传') || text.includes('已上传') || root.contains(confirmById))) break;
     }
     const open = root instanceof HTMLElement;
     if (!open) return { open: false, uploading: false, hasUploadedItem: false, confirmEnabled: false, fileName: '' };
@@ -449,8 +463,8 @@ async function inspectToutiaoCoverUpload(webContents: WebContents): Promise<Tout
       && confirm.getAttribute('aria-disabled') !== 'true';
     const progressNodes = [...root.querySelectorAll('[role="progressbar"],[class*="progress"],[class*="Progress"]')];
     const activeProgress = progressNodes.some((node) => {
-      const value = Number(node.getAttribute('aria-valuenow'));
-      if (Number.isFinite(value)) return value < 100;
+      const value = node.getAttribute('aria-valuenow');
+      if (value !== null && Number.isFinite(Number(value))) return Number(value) < 100;
       const parentWidth = node.getBoundingClientRect().width;
       if (parentWidth <= 0) return false;
       return [...node.querySelectorAll('*')].some((child) => {
@@ -459,7 +473,7 @@ async function inspectToutiaoCoverUpload(webContents: WebContents): Promise<Tout
       });
     });
     const uploading = activeProgress || /上传中|处理中|正在上传|解析中/.test(text);
-    const hasUploadedItem = root.querySelectorAll('img').length > 0 || /已上传\\s*\\d+\\s*张/.test(text);
+    const hasUploadedItem = root.querySelectorAll('img').length > 0 || /已上传\\s*[1-9]\\d*\\s*张/.test(text);
     const fileInput = root.querySelector('input[type="file"]');
     const fileName = fileInput instanceof HTMLInputElement && fileInput.files?.length ? fileInput.files[0].name : '';
     return { open: true, uploading, hasUploadedItem, confirmEnabled, fileName };
@@ -496,13 +510,27 @@ async function closeToutiaoCoverUploadDialog(webContents: WebContents): Promise<
   })()`);
 }
 
-async function locateToutiaoCoverFileInput(webContents: WebContents): Promise<string> {
+async function locateToutiaoCoverFileInput(webContents: WebContents, requireDialog = false): Promise<string> {
   return await webContents.executeJavaScript(`(() => {
     const marker = 'data-geo-desktop-cover-file';
     document.querySelectorAll('[' + marker + ']').forEach((element) => element.removeAttribute(marker));
+    let root = document;
+    if (${requireDialog}) {
+      const local = [...document.querySelectorAll('button.upload-btn')].filter(button =>
+        button.getClientRects().length && button.textContent.trim() === '本地上传');
+      if (local.length === 1 && local[0].querySelector('input[type="file"]')) root = local[0];
+      else {
+        const confirm = [...document.querySelectorAll('[data-e2e="imageUploadConfirm-btn"],button')].find(node =>
+          node.getClientRects().length && (node.matches('[data-e2e="imageUploadConfirm-btn"]') || node.textContent.trim() === '确定')
+          && node.closest('[role="dialog"],.byte-drawer,.byte-modal'));
+        const dialog = confirm?.closest('[role="dialog"],.byte-drawer,.byte-modal');
+        if (!dialog) return '';
+        root = dialog;
+      }
+    }
     const candidates = [
-      ...document.querySelectorAll('.upload-btn input[type="file"]'),
-      ...document.querySelectorAll('input[type="file"]'),
+      ...root.querySelectorAll('.upload-btn input[type="file"]'),
+      ...root.querySelectorAll('input[type="file"]'),
     ].filter((element, index, all) => all.indexOf(element) === index);
     const target = candidates.find((input) => {
       if (!(input instanceof HTMLInputElement)) return false;
@@ -635,6 +663,142 @@ async function uploadCover(webContents: WebContents, coverPath: string): Promise
     return await task;
   } finally {
     if (activeToutiaoCoverUploads.get(webContents) === task) activeToutiaoCoverUploads.delete(webContents);
+  }
+}
+
+type ToutiaoBodyImage = { marker: string; source: string; alt: string };
+
+async function prepareToutiaoBody(webContents: WebContents, html: string): Promise<{ html: string; images: ToutiaoBodyImage[] }> {
+  if (!/data:image\//i.test(html)) return { html, images: [] };
+  const prefix = 'GEO配图' + randomUUID().replaceAll('-', '');
+  return await webContents.executeJavaScript(`(() => {
+    const draft = document.createElement('template'); draft.innerHTML = ${JSON.stringify(html)};
+    const images = [...draft.content.querySelectorAll('img[src^="data:" i]')].map((image, index) => {
+      const marker = ${JSON.stringify(prefix)} + '第' + (index + 1) + '处';
+      const result = { marker, source: image.getAttribute('src'), alt: image.alt };
+      image.replaceWith(document.createTextNode(marker));
+      return result;
+    });
+    return { html: draft.innerHTML, images };
+  })()`);
+}
+
+type ToutiaoBodyImageStep = 'open' | 'inserted' | 'cleanup' | 'read';
+type ToutiaoBodyImageState = { index?: number; count?: number; url?: string; urls?: string[]; markersRemain?: boolean; error?: string };
+
+function toutiaoBodyImageStep(
+  webContents: WebContents, action: ToutiaoBodyImageStep, marker = '', index = 0, count = 0, alt = '', markers: string[] = [],
+): Promise<ToutiaoBodyImageState> {
+  return webContents.executeJavaScript(`(async () => {
+    ${editorLookup}
+    ${bodyInspection}
+    if (!(body instanceof HTMLElement)) return { error: '未找到头条正文编辑区' };
+    const step = ${JSON.stringify(action)};
+    const marker = ${JSON.stringify(marker)};
+    const markers = ${JSON.stringify(markers)};
+    const count = ${count};
+    const index = ${index};
+    const imageNodes = () => editorImages(body);
+    const slotFor = (text) => [...body.children].find(node => node.textContent.trim() === text);
+    const selectSlot = (slot, collapse) => {
+      body.focus({ preventScroll: true });
+      const selection = document.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(slot);
+      if (collapse) range.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    };
+    if (step === 'read') return {
+      urls: imageNodes().map(image => image.src),
+      markersRemain: markers.some(text => body.textContent.includes(text)),
+    };
+    if (step === 'cleanup') {
+      for (const text of markers) {
+        const slot = slotFor(text);
+        if (!slot) continue;
+        selectSlot(slot, false);
+        document.execCommand('delete', false);
+      }
+      return {};
+    }
+    const slot = slotFor(marker);
+    if (!slot) return { error: '正文里的插图位置已变更' };
+    if (step === 'open') {
+      const button = findVisible('.syl-toolbar-tool.image button');
+      if (!(button instanceof HTMLButtonElement) || button.disabled) return { error: '未找到正文的插入图片按钮' };
+      const images = imageNodes();
+      const before = images.filter(image => slot.compareDocumentPosition(image) & Node.DOCUMENT_POSITION_PRECEDING).length;
+      slot.scrollIntoView({ block: 'center' });
+      selectSlot(slot, true);
+      // Let ProseMirror commit the DOM selection before the toolbar blurs it.
+      await new Promise(resolve => setTimeout(resolve, 120));
+      button.click();
+      return { index: before, count: images.length };
+    }
+    const images = imageNodes();
+    if (images.length <= count) return {};
+    if (images.length !== count + 1) return { error: '正文新增图片数量不符，预期新增 1 张，实际新增 ' + (images.length - count) + ' 张' };
+    const picture = images[index];
+    if (![slot.previousElementSibling, slot, slot.nextElementSibling].some(node => node?.contains(picture))) {
+      return { error: '上传的图片没有插入到原图位置' };
+    }
+    if (!/^https?:\\/\\//i.test(picture.src) || !picture.complete || !picture.naturalWidth) return {};
+    if (${JSON.stringify(alt)}) picture.alt = ${JSON.stringify(alt)};
+    const url = picture.src;
+    selectSlot(slot, false);
+    if (!document.execCommand('delete', false) || slotFor(marker)) return { error: '上传后未能清除插图占位' };
+    return { url };
+  })()`);
+}
+
+async function uploadToutiaoBodyImages(webContents: WebContents, images: ToutiaoBodyImage[]): Promise<string[]> {
+  if (!images.length) return [];
+  const directory = await mkdtemp(join(tmpdir(), 'geo-toutiao-body-'));
+  const uploaded: string[] = [];
+  try {
+    for (const [position, { marker, source, alt }] of images.entries()) {
+      try {
+        const [, format, data] = /^data:image\/(jpeg|png|gif|webp);base64,([a-z0-9+/]+={0,2})$/i.exec(source) ?? [];
+        if (!format || !data) throw new Error('素材图片格式不受支持');
+        const extension = format.toLowerCase() === 'jpeg' ? 'jpg' : format.toLowerCase();
+        const path = join(directory, `body-${position + 1}.${extension}`);
+        await writeFile(path, Buffer.from(data, 'base64'), { mode: 0o600 });
+        const opened = await toutiaoBodyImageStep(webContents, 'open', marker);
+        if (opened.index === undefined || opened.count === undefined) throw new Error(opened.error || '插图入口未打开');
+        let selector = '';
+        for (let attempt = 0; !selector && attempt < 30; attempt++) {
+          selector = await locateToutiaoCoverFileInput(webContents, true);
+          if (!selector) await delay(300);
+        }
+        if (!selector) throw new Error('未找到图片弹窗中的本地上传控件');
+        // CDP already fires the body input's change handler. Replaying it queues the same file again.
+        await setFileInput(webContents, selector, path, false);
+        const deadline = Date.now() + 55_000;
+        let confirmed = false;
+        while (Date.now() < deadline) {
+          const picker = await inspectToutiaoCoverUpload(webContents);
+          if (!confirmed && picker.open && picker.confirmEnabled && !picker.uploading && picker.hasUploadedItem) {
+            confirmed = await confirmCoverDialog(webContents);
+          } else if (confirmed || !picker.open) {
+            const state = await toutiaoBodyImageStep(webContents, 'inserted', marker, opened.index, opened.count, alt);
+            if (state.error) throw new Error(state.error);
+            if (state.url) { uploaded.push(state.url); break; }
+          }
+          await delay(400);
+        }
+        if (uploaded.length !== position + 1) throw new Error('未在正文原位置读到平台返回的图片地址');
+      } catch (error) {
+        throw new Error(`TOUTIAO_BODY_IMAGE_UPLOAD_FAILED: 第 ${position + 1}/${images.length} 张正文图片：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      }
+    }
+    return uploaded;
+  } catch (error) {
+    await closeToutiaoCoverUploadDialog(webContents).catch(() => undefined);
+    await toutiaoBodyImageStep(webContents, 'cleanup', '', 0, 0, '', images.map(image => image.marker)).catch(() => undefined);
+    throw error;
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
 }
 
@@ -812,9 +976,11 @@ export async function fillToutiaoDraft(
   coverPath: string,
 ): Promise<DraftFillResult> {
   await ensureToutiaoEditor(webContents);
-  const initialWrite = await writeToutiaoContent(webContents, title, html, 'insert');
+  const prepared = await prepareToutiaoBody(webContents, html);
+  const initialWrite = await writeToutiaoContent(webContents, title, prepared.html, 'insert');
   await delay(1_200);
-  await recoverToutiaoContent(webContents, title, html, 'initial_fill', initialWrite);
+  await recoverToutiaoContent(webContents, title, prepared.html, 'initial_fill', initialWrite);
+  const uploaded = await uploadToutiaoBodyImages(webContents, prepared.images);
   let noAdsSelected: boolean | null;
   try {
     noAdsSelected = await ensureNoAds(webContents);
@@ -843,7 +1009,24 @@ export async function fillToutiaoDraft(
     if (draftSaveState === 'saved' || draftSaveState === 'failed') break;
     await delay(500);
   }
-  const { check, ...stableContent } = await recoverToutiaoContent(webContents, title, html, 'after_save_check');
+  // A write recovery at this point would replace the native uploads with the original inline URLs.
+  const { check, ...stableContent } = uploaded.length
+    ? await verifyToutiaoContent(webContents, title, html)
+    : await recoverToutiaoContent(webContents, title, html, 'after_save_check');
+  if (uploaded.length) {
+    if (!check.titleFilled || !check.bodyFilled || !stableContent.formatVerification.preserved) {
+      throw Object.assign(new Error(`TOUTIAO_CONTENT_NOT_STABLE: ${describeToutiaoContentMismatch({ check, ...stableContent })}`), {
+        details: { toutiaoContent: { stage: 'after_save_check', checks: [{ method: 'read', writePath: null, ...check }] } },
+      });
+    }
+    const state = await toutiaoBodyImageStep(webContents, 'read', '', 0, 0, '', prepared.images.map(image => image.marker));
+    let matched = 0;
+    for (const url of state.urls ?? []) if (url === uploaded[matched]) matched++;
+    if (state.error || state.markersRemain || state.urls?.length !== check.expectedBlocks.images || matched !== uploaded.length) {
+      throw new Error(`TOUTIAO_BODY_IMAGE_NOT_STABLE: 保存后读到 ${state.urls?.length ?? 0}/${check.expectedBlocks.images} 张正文图片，确认原上传图片 ${matched}/${uploaded.length} 张`);
+    }
+    if (draftSaveState !== 'saved') throw new Error(`TOUTIAO_DRAFT_SAVE_UNCONFIRMED: 正文图片已上传，但未确认头条保存草稿（${draftSaveState}）`);
+  }
   const finalState = await webContents.executeJavaScript(`(() => {
     const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
     return {
@@ -865,6 +1048,7 @@ export async function fillToutiaoDraft(
     titleFilled: check.titleFilled,
     bodyFilled: check.bodyFilled,
     coverUploaded,
+    bodyImagesUploaded: uploaded.length,
     noAdsSelected: finalNoAdsSelected ?? noAdsSelected,
     aiDeclarationSelected: finalAiDeclarationSelected || aiDeclarationSelected,
     draftSaveState,

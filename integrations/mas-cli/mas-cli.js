@@ -103,7 +103,8 @@ function run(argv) {
       if (!ready) throw new Error('Lingxi Workspace did not become ready. Open the app and copy 连接 WorkBuddy again.');
     }
     // Never retry the command automatically: a publish might already have reached the platform.
-    var result = request(target, '/v1/cli', { args: args, stdin: stdin, files: files }, 300);
+    var timeout = args[0] === 'fill' || args[0] === 'publish' ? 985 : 300;
+    var result = request(target, '/v1/cli', { args: args, stdin: stdin, files: files }, timeout);
     write($.NSFileHandle.fileHandleWithStandardOutput, result.stdout);
     write($.NSFileHandle.fileHandleWithStandardError, result.stderr);
     $.exit(result.exitCode);

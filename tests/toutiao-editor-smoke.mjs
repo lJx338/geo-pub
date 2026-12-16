@@ -31,6 +31,9 @@ try {
       await session.defaultSession.protocol.handle('https', request => {
         const url = new URL(request.url); const key = url.pathname + url.search;
         global.requests.push(url.href);
+        if (key === '/fixture-upload.png') {
+          return new Response(require('node:fs').readFileSync(${JSON.stringify(resolve('build/icon.png'))}), { headers: { 'Content-Type': 'image/png' } });
+        }
         return new Response(global.pages[key] || '<html><body>Unknown fixture</body></html>', { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
       });
       const window = new BrowserWindow({ width: 1000, height: 700, show: false, webPreferences: { backgroundThrottling: false } });
@@ -146,14 +149,14 @@ try {
   const coverPath = join(directory, 'cover.png');
   await writeFile(coverPath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64'));
   const originalBody = '<h2>印刷 logo</h2><ul><li>每批检查</li><li>末段保留</li></ul>';
-  const fill = () => app.evaluate(async ({ BrowserWindow }, args) => {
+  const fill = (body = originalBody) => app.evaluate(async ({ BrowserWindow }, args) => {
     const original = global.setTimeout;
     global.setTimeout = (fn, ms, ...rest) => original(fn, Math.min(ms, 25), ...rest);
     try {
       return await global.adapter.fillToutiaoDraft(BrowserWindow.getAllWindows()[0].webContents, '正文兼容测试', args.body, args.coverPath);
     } catch (error) { return { error: error.message, diagnostic: error.details?.toutiaoContent }; }
     finally { global.setTimeout = original; }
-  }, { body: originalBody, coverPath });
+  }, { body, coverPath });
 
   for (const { pasteSupported, corruptAfterSave } of [
     { pasteSupported: true, corruptAfterSave: false },
@@ -203,6 +206,49 @@ try {
       check(`persistent truncation records the ${result.diagnostic.stage} stage, write attempts, and missing range`);
     }
   }
+
+  await setup(`${origin}/profile_v4/graphic/articles`, html(`
+    ${fields()}
+    <div class="syl-toolbar-tool image"><button type="button">插入图片</button></div>
+    <label><input type="checkbox" checked>引用AI</label>
+    <section>展示封面<label>单图</label><label>无封面</label><button>编辑</button><button>替换</button></section>
+    <p>草稿已保存</p><button id="publish">预览并发布</button>
+    <script>
+      window.uploads = 0;
+      window.published = false;
+      document.querySelector('#publish').onclick = () => window.published = true;
+      document.querySelector('.syl-toolbar-tool.image button').onclick = () => {
+        const anchor = document.getSelection().anchorNode;
+        const slot = (anchor instanceof Element ? anchor : anchor.parentElement).closest('p');
+        const modal = document.createElement('div');
+        modal.setAttribute('role', 'dialog');
+        modal.innerHTML = '<h2>上传图片</h2><button>本地上传</button><label class="upload-btn"><input type="file" accept="image/png"></label><div class="file-preview"></div><button data-e2e="imageUploadConfirm-btn" disabled>确定</button>';
+        document.body.append(modal);
+        const confirm = modal.querySelector('[data-e2e="imageUploadConfirm-btn"]');
+        modal.querySelector('input').onchange = event => {
+          if (!event.target.files[0]?.size) return;
+          window.uploads++;
+          modal.querySelector('.file-preview').innerHTML = '<img src="/fixture-upload.png">';
+          confirm.disabled = false;
+        };
+        confirm.onclick = () => {
+          slot.insertAdjacentHTML('beforebegin', '<div class="pgc-image" contenteditable="false"><img src="/fixture-upload.png"><img src="/fixture-upload.png" aria-hidden="true"><div class="editor-image-menu"><a>编辑</a><a>搜图</a></div></div>');
+          modal.remove();
+        };
+      };
+    </script>`));
+  const withImage = '<p>编辑正文</p><p><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==" alt="现场配图"></p><p>图注正文</p>';
+  const withUploadedImage = await fill(withImage);
+  assert.equal(withUploadedImage.bodyFilled, true, JSON.stringify(withUploadedImage));
+  assert.equal(withUploadedImage.bodyImagesUploaded, 1);
+  assert.equal(withUploadedImage.formatVerification.actual.images, 1);
+  assert.equal(withUploadedImage.draftSaveState, 'saved');
+  const actualImage = page.locator('.ProseMirror .pgc-image img').first();
+  assert.equal(await actualImage.getAttribute('src'), '/fixture-upload.png');
+  assert.equal(await actualImage.getAttribute('alt'), '现场配图');
+  assert.deepEqual(await page.evaluate(() => [window.uploads, window.published]), [1, false]);
+  assert.doesNotMatch(await page.locator('.ProseMirror').innerText(), /GEO配图/);
+  check('uploads local body images and ignores only the editor image menu during saved-draft verification');
 
   console.log(`Toutiao editor smoke passed: ${passed} scenarios.`);
 } finally {

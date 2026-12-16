@@ -70,6 +70,7 @@ export const publishingDefaultsSchema = z.object({
 export type PublishingDefaults = z.infer<typeof publishingDefaultsSchema>;
 
 export const platformOptionsSchema = z.object({
+  penguin: z.object({ imageAiDeclaration: z.enum(['all', 'none']) }).strict().optional(),
   douyin: z.object({
     contentType: douyinContentTypeSchema,
     musicMode: z.enum(['auto', 'manual']).optional(),

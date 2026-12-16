@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { build } from 'esbuild';
@@ -13,14 +13,17 @@ try {
   const adapterPath = join(directory, 'adapter.cjs');
   await build({ entryPoints: ['src/main/publish-adapter.ts'], outfile: adapterPath, bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
   const controlsPath = join(directory, 'controls.cjs');
-  await build({ stdin: { contents: "export { clickZhihuPublishControl } from './src/main/zhihu-publish-controls.ts'; export { ensureZhihuEditor } from './src/main/zhihu-adapter.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: controlsPath, bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
+  await build({ stdin: { contents: "export { clickZhihuPublishControl } from './src/main/zhihu-publish-controls.ts'; export { ensureZhihuEditor } from './src/main/zhihu-adapter.ts'; export { insertZhihuBodyImage, verifyZhihuBodyImages } from './src/main/zhihu-body-images.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: controlsPath, bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
   const entry = join(directory, 'main.cjs');
+  const picturePath = resolve('build/icon.png');
   await writeFile(entry, `const { app, BrowserWindow, session } = require('electron');
     global.fixtureAdapter = require(${JSON.stringify(adapterPath)});
     global.fixtureControls = require(${JSON.stringify(controlsPath)});
     app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
     app.whenReady().then(async () => {
-      await session.defaultSession.protocol.handle('https', () => new Response('<!doctype html><html><body>Fixture</body></html>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
+      await session.defaultSession.protocol.handle('https', request => ['picx.zhimg.com', 'pic-private.zhihu.com'].includes(new URL(request.url).hostname)
+        ? new Response(require('node:fs').readFileSync(${JSON.stringify(picturePath)}), { headers: { 'Content-Type': 'image/png' } })
+        : new Response('<!doctype html><html><body>Fixture</body></html>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
       const window = new BrowserWindow({ width: 1000, height: 700, show: false, webPreferences: { backgroundThrottling: false } });
       await window.loadURL('https://zhuanlan.zhihu.com/p/42/edit');
     });`);
@@ -44,15 +47,15 @@ try {
     const { clickZhihuPublishControl } = global.fixtureControls;
     return BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(`(${clickZhihuPublishControl.toString()})(${JSON.stringify(id)}, ${JSON.stringify(phase)})`, true);
   }, { controlsPath, phase, id });
-  const run = async () => app.evaluate(async ({ BrowserWindow }, adapterPath) => {
+  const run = async (html = '') => app.evaluate(async ({ BrowserWindow }, html) => {
     const { publishFilledDraft } = global.fixtureAdapter;
     // Accelerate only main-process polling; renderer layout and click delivery
     // still use the real Chromium event loop.
     const original = global.setTimeout;
     global.setTimeout = (fn, ms, ...args) => original(fn, Math.min(ms, 5), ...args);
-    try { return await publishFilledDraft(BrowserWindow.getAllWindows()[0].webContents, 'zhihu', '测试文章'); }
+    try { return await publishFilledDraft(BrowserWindow.getAllWindows()[0].webContents, 'zhihu', '测试文章', html); }
     finally { global.setTimeout = original; }
-  }, adapterPath);
+  }, html);
   const counts = () => page.evaluate(() => [window.primaryCount, window.confirmationCount]);
 
   for (const zoom of [0.8, 1, 1.25, 1.5]) {
@@ -130,6 +133,54 @@ try {
   await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div role="dialog">安全验证<button onclick="window.noticeClicks++">确定</button></div>'));
   await assert.rejects(ensureEditor(), /ZHIHU_LOGIN_REQUIRED/);
   assert.equal(await page.evaluate(() => window.noticeClicks), 1, 'never dismiss verification prompts');
+
+  await setup("history.replaceState({}, '', '/p/42');", '<textarea placeholder="请输入标题">测试文章</textarea><button class="ToolbarButton" aria-label="图片">图片</button>');
+  const editor = '.public-DraftEditor-content[contenteditable="true"]';
+  await page.evaluate(() => {
+    const body = document.querySelector('#editor');
+    body.className = 'public-DraftEditor-content';
+    body.textContent = '插图前';
+    document.querySelector('button.ToolbarButton').onclick = () => {
+      const dialog = document.createElement('div');
+      dialog.className = 'Modal';
+      dialog.innerHTML = '<button>上传图片</button><button>个人素材</button><input type=file accept="image/*" hidden><span>上传中</span><button id="insert-image">插入图片</button>';
+      dialog.querySelector('input').onchange = () => {
+        setTimeout(() => { dialog.querySelector('span').textContent = '已上传 1 张图片，拖拽可调整顺序'; }, 500);
+      };
+      dialog.querySelector('#insert-image').onclick = () => {
+        if (!dialog.querySelector('span').textContent.startsWith('已上传')) {
+          dialog.remove();
+          return;
+        }
+        const picture = document.createElement('img');
+        picture.src = 'https://pic-private.zhihu.com/body-image.png';
+        body.append(picture);
+        dialog.remove();
+      };
+      document.body.append(dialog);
+    };
+  });
+  const upload = await app.evaluate(async ({ BrowserWindow }, { editor, source }) => {
+    const view = BrowserWindow.getAllWindows()[0].webContents;
+    view.debugger.attach('1.3');
+    try { return await global.fixtureControls.insertZhihuBodyImage(view, editor, source, [], 1); }
+    finally { view.debugger.detach(); }
+  }, { editor, source: 'data:image/png;base64,' + (await readFile(picturePath)).toString('base64') });
+  assert.deepEqual(upload, { url: 'https://pic-private.zhihu.com/body-image.png', prefix: '插图前' });
+  await page.locator(editor).evaluate(body => body.append('插图后'));
+  const html = '<p>插图前</p><p><img src="https://example.test/body.png"></p><p>插图后</p>';
+  await page.locator(editor).evaluate(body => {
+    const picture = body.querySelector('img');
+    const placeholder = picture.cloneNode();
+    placeholder.src = 'data:image/png;base64,invalid';
+    picture.replaceWith(placeholder);
+  });
+  assert.equal((await run(html)).stage, 'draft_verify');
+  assert.deepEqual(await counts(), [0, 0], 'a missing or local-placeholder image must block publication');
+  await page.locator(editor + ' img').evaluate(image => { image.src = 'https://picx.zhimg.com/body-image.png'; });
+  await page.locator(editor + ' img').evaluate(image => image.decode());
+  assert.equal((await run(html)).status, 'success');
+  assert.deepEqual(await counts(), [1, 0]);
 
   console.log('Zhihu publish smoke passed: zoom/scroll, direct submit, panel/modal confirmation, obstruction, ambiguity, rerender, no duplicate submit, platform error.');
 } finally {

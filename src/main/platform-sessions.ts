@@ -1,4 +1,4 @@
-import { assertDistributionInput, assertRequiredFillFields } from '../shared/distribution-requirements.js';
+import { assertDistributionInput, assertRequiredFillFields, NETEASE_DRAFT_TIMEOUT_MS } from '../shared/distribution-requirements.js';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BrowserWindow, session, WebContents, WebContentsView } from 'electron';
@@ -133,8 +133,8 @@ async function withEvidenceTimeout<T>(operation: Promise<T>, timeoutMs = 1_500):
 export class OperationTimeoutError extends Error {
   readonly details: unknown;
 
-  constructor(details: unknown) {
-    super('PLATFORM_OPERATION_TIMEOUT: 平台页面在 4 分钟内没有完成，请检查网络或重新登录后再试');
+  constructor(details: unknown, timeoutMs: number) {
+    super(`PLATFORM_OPERATION_TIMEOUT: 平台页面在 ${Math.ceil(timeoutMs / 60_000)} 分钟内没有完成，请检查网络或重新登录后再试`);
     this.details = details;
   }
 }
@@ -148,8 +148,8 @@ export async function withOperationDeadline<T>(
   const deadline = new Promise<never>((_resolve, reject) => {
     timeout = setTimeout(() => {
       void onTimeout().then(
-        (details) => reject(new OperationTimeoutError(details)),
-        () => reject(new OperationTimeoutError(null)),
+        (details) => reject(new OperationTimeoutError(details, timeoutMs)),
+        () => reject(new OperationTimeoutError(null, timeoutMs)),
       );
     }, timeoutMs);
   });
@@ -443,7 +443,8 @@ export class PlatformSessions {
         options: { author: options.wechat?.author },
       }));
     }
-    return await this.runExclusive(async () => (await this.fillDraftInternal(platform, document, coverPath, options)).fill);
+    return await this.runExclusive(async () => (await this.fillDraftInternal(platform, document, coverPath, options)).fill,
+      platform === 'netease' ? NETEASE_DRAFT_TIMEOUT_MS : OPERATION_TIMEOUT_MS);
   }
 
   /** API tasks share the existing project/busy lock without starting a browser editor. */
@@ -490,16 +491,16 @@ export class PlatformSessions {
         : platform === 'lieju'
         ? await fillLiejuDraft(managed.view.webContents, document, coverPath, options.lieju)
         : platform === 'baijia'
-        ? await fillBaijiaDraft(managed.view.webContents, document.title, rendered.html, coverPath, options.baijia)
+        ? await fillBaijiaDraft(managed.view.webContents, document, coverPath, options.baijia)
         : platform === 'toutiao'
           ? await fillToutiaoDraft(managed.view.webContents, document.title, rendered.html, coverPath)
           : platform === 'zhihu'
             ? await fillZhihuDraft(managed.view.webContents, document.title, rendered.html, document.tags, coverPath)
             : platform === 'penguin'
-              ? await fillPenguinDraft(managed.view.webContents, document.title, rendered.html, normalizeArticleTags(document.tags), coverPath)
+              ? await fillPenguinDraft(managed.view.webContents, document, normalizeArticleTags(document.tags), coverPath)
               : platform === 'sohu'
-                ? await fillSohuDraft(managed.view.webContents, document.title, rendered.html, coverPath)
-                : await fillNeteaseDraft(managed.view.webContents, document.title, rendered.html, coverPath);
+                ? await fillSohuDraft(managed.view.webContents, document, coverPath)
+                : await fillNeteaseDraft(managed.view.webContents, document, coverPath);
       if (platform === 'lieju') {
         // Retain the exact page (including the captcha and in-memory files) for
         // manual submission, even if another platform is opened afterwards.
@@ -526,8 +527,9 @@ export class PlatformSessions {
     this.ensureProject();
     if (platform === 'lieju') throw new Error('LIEJU_MANUAL_ONLY: 列举网仅支持自动填充，验证和提交发布由用户手动完成');
     if (platform === 'wechat') throw new Error('WECHAT_DRAFT_ONLY: 微信公众号目前仅支持保存草稿');
+    const timeout = platform === 'netease' ? NETEASE_DRAFT_TIMEOUT_MS : OPERATION_TIMEOUT_MS;
     return await this.runExclusive(async () => {
-      const operationDeadline = Date.now() + OPERATION_TIMEOUT_MS;
+      const operationDeadline = Date.now() + timeout;
       const { fill, managed } = await this.fillDraftInternal(platform, document, coverPath, options);
       assertRequiredFillFields(platform, fill);
       if (managed.cancelled || managed.view.webContents.isDestroyed()) throw new Error(`PUBLISH_VIEW_MISSING: ${platform} 发布页面不存在`);
@@ -541,7 +543,9 @@ export class PlatformSessions {
               receiptScreenshot = await this.captureEvidence(receiptView, 'publish-success').catch(() => null);
             });
           })
-          : await publishFilledDraft(managed.view.webContents, platform, document.title, renderArticleDocument(document, platform).html);
+          : await publishFilledDraft(managed.view.webContents, platform, document.title, renderArticleDocument(document, platform).html, {
+            deadline: operationDeadline - 8_000, penguinImageAiDeclaration: options.penguin?.imageAiDeclaration,
+          });
         const screenshotPath = receiptScreenshot === undefined
           ? await this.captureEvidence(managed, `publish-${result.status}`).catch(() => null)
           : receiptScreenshot;
@@ -562,7 +566,7 @@ export class PlatformSessions {
         }
         throw enrichedError;
       }
-    });
+    }, timeout);
   }
 
   async recheckDouyin(projectId: string, lookup: DouyinWorkLookup, waitMs = 22_000) {
@@ -1378,7 +1382,7 @@ export class PlatformSessions {
     return Object.assign(target, { details: { ...existing, ...details } });
   }
 
-  private async runExclusive<T>(operation: () => Promise<T>, browserDeadline = true): Promise<T> {
+  private async runExclusive<T>(operation: () => Promise<T>, browserDeadline: number | false = OPERATION_TIMEOUT_MS): Promise<T> {
     this.pendingOperations += 1;
     this.onBusyChanged(true);
     const previous = this.operationTail;
@@ -1392,7 +1396,7 @@ export class PlatformSessions {
       // Official API requests carry their own deadlines. A browser timeout
       // cannot cancel an API write, so keep the project locked until it settles.
       return browserDeadline
-        ? await withOperationDeadline(task, OPERATION_TIMEOUT_MS, () => this.abortTimedOutBackgroundOperation())
+        ? await withOperationDeadline(task, browserDeadline, () => this.abortTimedOutBackgroundOperation())
         : await task;
     } finally {
       this.pendingOperations -= 1;
