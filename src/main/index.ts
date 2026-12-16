@@ -332,6 +332,7 @@ async function runDesktop(): Promise<void> {
       if (distributionRunning) throw new Error('PUBLISHER_BUSY: 分发任务运行中，暂时不能切换平台');
       return await sessions.open(request.platform);
     }
+    if (request.action === 'platform.management') return await sessions.inspectManagement(request.platform);
     if (request.action === 'platform.inspect') return await sessions.inspect(request.platform);
     if (request.action === 'draft.fill') {
       if (distributionRunning) throw new Error('PUBLISHER_BUSY: 桌面端分发任务运行中，请等待完成');

@@ -22,7 +22,7 @@ export interface PenguinDraftFillResult extends ArticleCoverResult {
   tagsApplied: string[];
   recommendedTagsDetected: boolean;
   aiDeclarationSelected: boolean;
-  declarationMode: 'ai_assisted' | 'none';
+  declarationMode: 'ai_assisted' | 'ai_generated';
   publishButtonDetected: boolean;
   url: string;
 }
@@ -77,9 +77,9 @@ export async function ensurePenguinEditor(webContents: WebContents, timeoutMs = 
   throw new Error('PENGUIN_EDITOR_NOT_READY: 企鹅号编辑器 120 秒内未就绪');
 }
 
-async function readContent(webContents: WebContents, title: string, html: string): Promise<{ titleFilled: boolean; bodyFilled: boolean; bodyVerificationSource: 'editor' | 'draft_cache' | 'page' | 'none'; title: string; bodyTextLength: number; formatVerification: PenguinDraftFillResult['formatVerification'] }> {
+export async function readPenguinContent(webContents: WebContents, title: string, html: string): Promise<{ titleFilled: boolean; bodyFilled: boolean; bodyVerificationSource: 'editor' | 'draft_cache' | 'page' | 'none'; title: string; bodyTextLength: number; formatVerification: PenguinDraftFillResult['formatVerification'] }> {
   return await webContents.executeJavaScript(`(() => {
-    const normalize = (value) => String(value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+    const normalize = (value) => String(value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
     const contentMatchesExpected = ${contentMatchesExpected.toString()};
     const holder = document.createElement('div'); holder.innerHTML = ${JSON.stringify(html)};
     const expected = normalize(holder.innerText || holder.textContent || '');
@@ -96,14 +96,17 @@ async function readContent(webContents: WebContents, title: string, html: string
       try { const value = JSON.parse(localStorage.getItem(key) || '{}'); return normalize(value.content || ''); } catch { return ''; }
     });
     const pageBody = normalize(document.body?.innerText || document.body?.textContent || '');
-    const editorMatch = bodies.some((body) => contentMatchesExpected(body, expected));
     const cacheMatch = cacheBodies.some((body) => contentMatchesExpected(body, expected));
     const pageMatch = contentMatchesExpected(pageBody, expected);
-    const bodyVerificationSource = editorMatch ? 'editor' : cacheMatch ? 'draft_cache' : pageMatch ? 'page' : 'none';
-    const actualBody = [...bodies, ...cacheBodies].sort((left, right) => right.length - left.length)[0] || '';
-    const actualStructure = bodyTargets.map((target) => countStructure(target)).sort((left, right) => (right.headings + right.lists + right.quotes + right.dividers + right.images) - (left.headings + left.lists + left.quotes + left.dividers + left.images))[0] || { headings: 0, lists: 0, quotes: 0, dividers: 0, images: 0 };
+    const matched = bodyTargets.map((target, i) => ({ target, body: bodies[i] }))
+      .filter(({ body }) => contentMatchesExpected(body, expected))
+      .map(({ target, body }) => ({ body, structure: countStructure(target) }))
+      .sort((a,b) => b.structure.images - a.structure.images || b.body.length - a.body.length)[0];
+    const bodyVerificationSource = matched ? 'editor' : cacheMatch ? 'draft_cache' : pageMatch ? 'page' : 'none';
+    const actualBody = matched?.body || [...bodies, ...cacheBodies].sort((left, right) => right.length - left.length)[0] || '';
+    const actualStructure = matched?.structure || { headings: 0, lists: 0, quotes: 0, dividers: 0, images: 0 };
     const labels = { headings: '小标题', lists: '列表', quotes: '引用', dividers: '分隔线', images: '正文图片' };
-    const degradedBlocks = Object.keys(expectedStructure).filter((key) => actualStructure[key] < expectedStructure[key]).map((key) => labels[key]);
+    const degradedBlocks = Object.keys(expectedStructure).filter((key) => key === 'images' ? actualStructure[key] !== expectedStructure[key] : actualStructure[key] < expectedStructure[key]).map((key) => labels[key]);
     if (bodyVerificationSource !== 'editor' && degradedBlocks.length === 0 && Object.values(expectedStructure).some(Boolean)) degradedBlocks.push('编辑器结构无法确认');
     return { titleFilled: actualTitle === normalize(${JSON.stringify(title)}), bodyFilled: bodyVerificationSource !== 'none', bodyVerificationSource, title: actualTitle, bodyTextLength: actualBody.length, formatVerification: { expected: expectedStructure, actual: actualStructure, preserved: degradedBlocks.length === 0, degradedBlocks } };
   })()`);
@@ -136,10 +139,10 @@ async function fillContent(webContents: WebContents, title: string, html: string
       bodyTarget.dispatchEvent(new Event('change', { bubbles: true }));
     }
   })()`);
-  let result = await readContent(webContents, title, html);
+  let result = await readPenguinContent(webContents, title, html);
   for (let attempt = 0; attempt < 8 && (!result.titleFilled || !result.bodyFilled || !result.formatVerification.preserved); attempt += 1) {
     await delay(500 + attempt * 150);
-    result = await readContent(webContents, title, html);
+    result = await readPenguinContent(webContents, title, html);
   }
   return result;
 }
@@ -208,30 +211,30 @@ async function clickAt(webContents: WebContents, point: { x: number; y: number }
 async function selectPenguinDeclaration(webContents: WebContents, declarationText: string): Promise<boolean> {
   const declarationLiteral = JSON.stringify(declarationText);
   const readAppliedState = async (): Promise<boolean> => await webContents.executeJavaScript(`(() => {
-    const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
+    const normalize = (value) => String(value || '').replace(/\\s+/g, '');
     const root = document.querySelector('#articlePublish-selfDeclaration');
-    if (root instanceof HTMLElement && normalize(root.textContent).includes(${declarationLiteral})) return true;
+    if (root instanceof HTMLElement && normalize(root.innerText).includes(${declarationLiteral})) return true;
     // The editor has changed the wrapper markup several times. Once the
     // dialog is closed, accept a checked radio/custom radio whose label is
     // the requested declaration even when the stable id is absent.
     return [...document.querySelectorAll('input[type="radio"],[role="radio"],[aria-checked="true"]')]
       .some((element) => {
-        if (!(element instanceof HTMLElement)) return false;
+        if (!(element instanceof HTMLElement) || element.closest('[role="dialog"],.omui-dialog-wrapper')) return false;
         const owner = element.closest('label,li,div') || element;
-        return normalize(owner.textContent).includes(${declarationLiteral})
+        return owner.getClientRects().length > 0 && normalize(owner.textContent).includes(${declarationLiteral})
           && (element instanceof HTMLInputElement ? element.checked : element.getAttribute('aria-checked') === 'true');
       });
   })()`);
 
   const finishOpenDialog = async (): Promise<boolean> => {
     const optionClicked = await webContents.executeJavaScript(`(() => {
-      const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+      const normalize = (value) => String(value || '').replace(/\\s+/g, '');
       const visible = (element) => element instanceof HTMLElement && element.getBoundingClientRect().width > 0
         && element.getBoundingClientRect().height > 0 && getComputedStyle(element).display !== 'none'
         && getComputedStyle(element).visibility !== 'hidden';
       const dialog = [...document.querySelectorAll('body *')]
         .filter(visible)
-        .filter((element) => normalize(element.textContent).includes('发布内容自主声明')
+        .filter((element) => normalize(element.textContent).match(/(?:发布内容|添加内容|作者)?自主声明/)
           && normalize(element.textContent).includes(${declarationLiteral}))
         .filter((element) => [...element.querySelectorAll('button,[role="button"]')]
           .some((button) => visible(button) && ['确认', '确定', '保存'].includes(normalize(button.textContent))))
@@ -256,13 +259,13 @@ async function selectPenguinDeclaration(webContents: WebContents, declarationTex
     if (!optionClicked) return false;
     await delay(300);
     const confirmed = await webContents.executeJavaScript(`(() => {
-      const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+      const normalize = (value) => String(value || '').replace(/\\s+/g, '');
       const visible = (element) => element instanceof HTMLElement && element.getBoundingClientRect().width > 0
         && element.getBoundingClientRect().height > 0 && getComputedStyle(element).display !== 'none'
         && getComputedStyle(element).visibility !== 'hidden';
       const dialog = [...document.querySelectorAll('body *')]
         .filter(visible)
-        .filter((element) => normalize(element.textContent).includes('发布内容自主声明')
+        .filter((element) => normalize(element.textContent).match(/(?:发布内容|添加内容|作者)?自主声明/)
           && normalize(element.textContent).includes(${declarationLiteral}))
         .filter((element) => [...element.querySelectorAll('button,[role="button"]')]
           .some((button) => visible(button) && ['确认', '确定', '保存'].includes(normalize(button.textContent))))
@@ -296,50 +299,43 @@ async function selectPenguinDeclaration(webContents: WebContents, declarationTex
 
   if (await readAppliedState()) return true;
   if (await finishOpenDialog()) return true;
-  const entry = await webContents.executeJavaScript(`(() => {
-    const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
-    const visible = (element) => element instanceof HTMLElement && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0;
-    window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'auto' });
-    const root = document.querySelector('#articlePublish-selfDeclaration');
-    if (root && normalize(root.textContent).includes(${declarationLiteral})) return { selected: true, point: null };
-    const target = [...document.querySelectorAll('button,[role="button"],label,span,div')].filter(visible)
-      .filter((element) => /添加内容自主声明|作者声明：无需标注|该文章由AI辅助创作/.test(normalize(element.textContent)))
-      .sort((left, right) => left.getBoundingClientRect().width * left.getBoundingClientRect().height - right.getBoundingClientRect().width * right.getBoundingClientRect().height)[0];
-    if (!(target instanceof HTMLElement)) return { selected: false, point: null };
-    target.scrollIntoView({ block: 'center', inline: 'nearest' }); const rect = target.getBoundingClientRect();
-    return { selected: false, point: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } };
-  })()`);
-  if (entry.selected) return true;
-  if (!entry.point) return false;
-  await clickAt(webContents, entry.point); await delay(800);
-  await webContents.executeJavaScript(`(() => {
-    const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
-    const visible = (element) => element instanceof HTMLElement && element.getBoundingClientRect().width > 0
-      && element.getBoundingClientRect().height > 0 && getComputedStyle(element).display !== 'none';
-    const target = [...document.querySelectorAll('body *')].filter(visible)
-      .filter((element) => normalize(element.textContent) === ${declarationLiteral})
-      .sort((left, right) => left.getBoundingClientRect().width * left.getBoundingClientRect().height
-        - right.getBoundingClientRect().width * right.getBoundingClientRect().height)[0];
-    if (!(target instanceof HTMLElement)) return false;
-    const input = target.querySelector('input[type="radio"]') || target.closest('label')?.querySelector('input[type="radio"]');
-    if (input instanceof HTMLInputElement) {
-      input.click();
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-    } else target.click();
-    return true;
-  })()`);
-  await delay(500);
-  return await finishOpenDialog();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const opened = await webContents.executeJavaScript(`(() => {
+      const root = document.querySelector('#articlePublish-selfDeclaration');
+      if (!(root instanceof HTMLElement)) return false;
+      const text = el => el.innerText.replace(/\\s+/g, '');
+      root.scrollIntoView({block:'center'});
+      const visible = [root,...root.querySelectorAll('*')].filter(el => el instanceof HTMLElement && el.getClientRects().length);
+      const add = visible.reverse().find(el => text(el) === '添加内容自主声明');
+      if (add) { add.click(); return 'opened'; }
+      if (!text(root).includes('无需标注')) return false;
+      const clear = visible.find(el => el.matches('[class*="close" i],[class*="remove" i],[class*="delete" i],[aria-label="删除"]') || /^[×✕]$/.test(text(el)));
+      if (!clear) return false;
+      clear.click();
+      return 'cleared';
+    })()`);
+    if (!opened) return false;
+    await delay(500);
+    if (opened === 'opened') {
+      for (let check = 0; check < 5; check++) {
+        if (await finishOpenDialog()) return true;
+        await delay(400);
+      }
+      return false;
+    }
+  }
+  return false;
 }
 
-async function ensurePenguinDeclaration(webContents: WebContents): Promise<{ aiDeclarationSelected: boolean; declarationMode: 'ai_assisted' | 'none' }> {
+export async function ensurePenguinDeclaration(webContents: WebContents): Promise<Pick<PenguinDraftFillResult, 'aiDeclarationSelected' | 'declarationMode'>> {
+  // The author declaration is independent of the later image-source prompt.
+  if (await selectPenguinDeclaration(webContents, '该文章由AI生成')) {
+    return { aiDeclarationSelected: true, declarationMode: 'ai_generated' };
+  }
   if (await selectPenguinDeclaration(webContents, '该文章由AI辅助创作')) {
     return { aiDeclarationSelected: true, declarationMode: 'ai_assisted' };
   }
-  if (await selectPenguinDeclaration(webContents, '无需标注')) {
-    return { aiDeclarationSelected: false, declarationMode: 'none' };
-  }
-  throw new Error('PENGUIN_DECLARATION_NOT_APPLIED: AI辅助创作和无需标注均未能选择');
+  throw new Error('PENGUIN_DECLARATION_NOT_APPLIED: 未能确认文章 AI 自主声明，请在企鹅号编辑器中核对后再发布');
 }
 
 export async function fillPenguinDraft(webContents: WebContents, title: string, html: string, tags: string[], coverPath = ''): Promise<PenguinDraftFillResult> {

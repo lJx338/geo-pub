@@ -204,6 +204,24 @@ try {
     }
   }
 
+  const photoText = ['甲'.repeat(287), '乙'.repeat(222), '丙'.repeat(183), '编辑搜图' + '丁'.repeat(165)];
+  const article = photoText.join('<img src="/photo.png">');
+  const toolbar = '<div class="pgc-image" contenteditable="false"><img src="/photo.png"><div class="editor-image-menu"><a>编辑</a><a>搜图</a></div></div>';
+  await setup(origin + editor, html(fields('正文兼容测试', photoText.join(toolbar))));
+  const inspect = () => app.evaluate(async ({ BrowserWindow }, article) => {
+    const result = await global.adapter.verifyToutiaoContent(BrowserWindow.getAllWindows()[0].webContents, '正文兼容测试', article);
+    return result.check;
+  }, article);
+  const clean = await inspect();
+  assert.equal(clean.actualLength, 861);
+  assert.equal(clean.actualBlocks.images, 3);
+  assert.equal(clean.bodyFilled, true);
+  await page.locator('.pgc-image').first().evaluate(card => card.insertAdjacentHTML('beforeend', '<span>真实图注</span>'));
+  const changed = await inspect();
+  assert.equal(changed.bodyFilled, false);
+  assert.equal(changed.mismatchAt, 288);
+  check('ignores only image menus and detects real caption changes');
+
   console.log(`Toutiao editor smoke passed: ${passed} scenarios.`);
 } finally {
   await app?.close();

@@ -186,6 +186,7 @@ function showEditor(photo) {
     };
     document.body.append(dialog);
   };
+  if (mode === 'no-declaration' && !photo) document.querySelector('#declaration').closest('section').remove();
   editor.querySelector('#open-music').onclick = () => {
     const dialog = document.createElement('div');
     dialog.setAttribute('role', 'dialog');

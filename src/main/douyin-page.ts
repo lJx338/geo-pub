@@ -62,8 +62,38 @@ export function douyinPage(input: DouyinPageInput) {
   const fields = all(main, 'input:not([type=file]),textarea,[contenteditable=true]').filter(visible);
   const title = fields.find(e => /标题/.test(hint(e)) || (e instanceof HTMLInputElement && e.maxLength === 20));
   const editors = fields.filter(e => e !== title && e.matches('textarea,[contenteditable=true]') && !e.closest('[role=dialog]'));
-  const body = editors.find(e => /正文|作品描述|内容|描述/.test(hint(e))) || (editors.length === 1 ? editors[0] : undefined);
+  // The summary and image caption fields can also have “内容” or “描述” in their hints.
+  const articleEditor = input.type === 'article' ? editors.find(e => e.matches('.ProseMirror[contenteditable=true]')) : undefined;
+  const body = articleEditor || editors.find(e => /正文|作品描述|内容|描述/.test(hint(e))) || (editors.length === 1 ? editors[0] : undefined);
   const value = (e?: HTMLElement) => e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement ? e.value : text(e);
+  const articleText = (root: HTMLElement) => {
+    if (!root.querySelector('img')) return value(root);
+    // Read the live editor without mutating its selection or deleting matching words
+    // from the author's paragraphs and captions.
+    const isImageControl = (element: HTMLElement) => {
+      if (element.isContentEditable && !element.matches('button,[role=button],[class*="placeholder" i]')) return false;
+      const label = (element.textContent || '').replace(/[\s\u200b\ufeff]/g, '');
+      if (!/^(编辑图片|点击输入图片描述[（(]最多30字[）)])$/.test(label)) return false;
+      for (let p: HTMLElement | null = element; p && p !== root; p = p.parentElement) {
+        if (p.previousElementSibling?.matches('img') || p.querySelector('img')) return true;
+      }
+      return false;
+    };
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node instanceof Element) {
+          if (getComputedStyle(node).display === 'none' || (node instanceof HTMLElement && isImageControl(node))) return NodeFilter.FILTER_REJECT;
+          return node.matches('p,li,h1,h2,h3,h4,h5,blockquote,br') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        }
+        return node.nodeType === Node.TEXT_NODE && node.parentElement && getComputedStyle(node.parentElement).visibility === 'visible'
+          ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      },
+    });
+    const parts: string[] = [];
+    // Retain line boundaries for the second comparison immediately before publishing.
+    while (walker.nextNode()) parts.push(walker.currentNode.nodeValue ?? '\n');
+    return parts.join('').trim();
+  };
   const focusDescriptionEnd = (suffix?: string) => {
     if (!body?.isContentEditable || (suffix && !body.textContent?.replace(/[\s\u200b\ufeff]+$/g, '').endsWith(suffix))) return false;
     // EditorKit can reset the browser caret to the line start after re-rendering
@@ -147,7 +177,7 @@ export function douyinPage(input: DouyinPageInput) {
     return !el.disabled && /image|jpg|jpeg|webp|png/i.test(el.accept) && !/video/i.test(el.accept);
   });
   state.title = value(title);
-  state.text = value(body);
+  state.text = input.type === 'article' && body ? articleText(body) : value(body);
   if (input.type === 'article' && body) {
     const count = (selector: string) => all(body, selector).filter(e => visible(e) && text(e)).length;
     state.layout = { headings: count('h1,h2,h3,h4,h5,[role=heading]'), lists: count('ol,ul'), quotes: count('blockquote') };
@@ -212,7 +242,7 @@ export function douyinPage(input: DouyinPageInput) {
     state.topicText = mentions.map(text).join(' ');
     state.photoTopicLinks = serializedPhotoTopics(body);
   }
-  state.bodyImages = body ? all(body, 'img').filter(e => imageSource(e)).length : 0;
+  state.bodyImages = body ? all(body, input.type === 'article' ? 'img:not(.ProseMirror-separator)' : 'img').filter(e => imageSource(e)).length : 0;
   const galleryItems = gallery ? all(gallery, '[class^="img-"] > img').filter(visible) : [];
   const thumbnails = galleryItems.length ? galleryItems : visibleImages(gallery);
   state.pictureSlots = thumbnails.length;

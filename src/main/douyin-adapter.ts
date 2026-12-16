@@ -357,12 +357,6 @@ export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocumen
   const topics = normalizeArticleTags(doc.tags);
   const bodyDocument = { ...doc, tags: [] };
   const rendered = type === 'article' ? renderArticleDocument(bodyDocument, 'douyin') : undefined;
-  const discloseInArticle = type === 'article' && settings.aiGenerated && !(await snapshot()).declaration;
-  const disclosure = discloseInArticle ? '本文内容由 AI 生成。' : '';
-  if (disclosure && rendered) {
-    rendered.html += '<p>' + disclosure + '</p>';
-    rendered.text += '\n\n' + disclosure;
-  }
   const body = rendered?.text ?? douyinDescription(bodyDocument);
   if (type === 'article' && ([...doc.title].length > 30 || [...body].length > 20000))
     throw new Error('DOUYIN_ARTICLE_LIMIT: 文章标题最多 30 字，正文最多 20000 字');
@@ -380,7 +374,10 @@ export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocumen
       return !state.coverEditing && state.cover && state.cover !== previousCover ? state.cover : undefined;
     }, 80_000, 'DOUYIN_COVER_NOT_APPLIED: 文章封面尚未应用');
   }
-  if (settings.aiGenerated && !discloseInArticle && !(await snapshot()).declaration.match(/内容由\s*AI\s*生成/i)) {
+  // Some article editors have no declaration field. Never insert UI metadata into the author's prose.
+  const declarationBefore = (await snapshot()).declaration;
+  const useDeclaration = settings.aiGenerated && (type === 'image_text' || !!declarationBefore);
+  if (useDeclaration && !/内容由\s*AI\s*生成/i.test(declarationBefore)) {
     if (!(await page({ action: 'declaration' })).ok) throw new Error('DOUYIN_DECLARATION_REQUIRED: 未找到 AI 内容声明入口');
     await until(async () => (await page({ action: 'selectAI' })).ok || undefined, 3000, 'DOUYIN_DECLARATION_REQUIRED: 未找到 AI 内容声明');
     if (!(await page({ action: 'confirmAI' })).ok) throw new Error('DOUYIN_DECLARATION_REQUIRED: AI 声明未保存');
@@ -397,21 +394,37 @@ export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocumen
     if (block.type === 'image') return block.caption || '';
     if (block.type === 'list') return block.items;
     return block.type === 'divider' ? '' : block.text;
-  }).join('') + disclosure : body;
+  }).join('') : body;
+  let mismatches: string[] = [];
   const verified = await until(async () => {
     const s = await snapshot();
     if (s.error) throw new Error('DOUYIN_VALIDATION_FAILED: ' + s.error);
-    const galleryMatches = type === 'article' || (expectedPictures.length === s.pictures.length
-      && expectedPictures.every((v, i) => v === s.pictures[i]) && s.cover === expectedPictures[0]);
-    if (s.title === doc.title && compact(s.text) === compact(expectedText + s.topicText) && galleryMatches && s.cover
-      && JSON.stringify(s.topics) === JSON.stringify(topicsApplied)
-      && JSON.stringify(s.photoTopicLinks) === JSON.stringify(photoTopicLinks)
-      && (!expectedLayout || (s.layout.headings === expectedLayout.headings
-        && s.layout.lists === expectedLayout.lists && s.layout.quotes === expectedLayout.quotes))
-      && s.bodyImages === (rendered?.structuralExpectations.images ?? 0)
-      && (!music.name || s.applied.includes(music.name))
-      && (!settings.aiGenerated || discloseInArticle || /内容由\s*AI\s*生成/i.test(s.declaration))) return s;
-  }, 6000, 'DOUYIN_READBACK_FAILED: 标题、正文或排版、话题、图片顺序、封面、配乐或声明与稿件不符');
+    // Report only the last snapshot's differing fields and counts, never the draft itself.
+    mismatches = [];
+    const checkCount = (label: string, expected: number, actual: number) => {
+      if (expected !== actual) mismatches.push(`${label}（预期 ${expected}，读到 ${actual}）`);
+    };
+    if (s.title !== doc.title) mismatches.push('标题');
+    const expected = compact(expectedText + s.topicText);
+    const actual = compact(s.text);
+    if (actual !== expected) {
+      if (actual.length === expected.length) mismatches.push('正文内容');
+      else checkCount('正文字符数', expected.length, actual.length);
+    }
+    if (expectedLayout) {
+      checkCount('小标题数', expectedLayout.headings, s.layout.headings);
+      checkCount('列表数', expectedLayout.lists, s.layout.lists);
+      checkCount('引用数', expectedLayout.quotes, s.layout.quotes);
+    }
+    checkCount('正文图片数', expectedLayout?.images ?? 0, s.bodyImages);
+    if (type === 'image_text' && JSON.stringify(s.pictures) !== JSON.stringify(expectedPictures)) mismatches.push('图文图片或顺序');
+    if (!s.cover || (type === 'image_text' && s.cover !== expectedPictures[0])) mismatches.push('封面');
+    if (JSON.stringify(s.topics) !== JSON.stringify(topicsApplied)
+      || JSON.stringify(s.photoTopicLinks) !== JSON.stringify(photoTopicLinks)) mismatches.push('话题');
+    if (music.name && !s.applied.includes(music.name)) mismatches.push('配乐');
+    if (useDeclaration && !/内容由\s*AI\s*生成/i.test(s.declaration)) mismatches.push('AI 声明');
+    if (!mismatches.length) return s;
+  }, 6000, () => `DOUYIN_READBACK_FAILED: 以下项目与稿件不符：${mismatches.join('、')}`);
   const { text, layout, pictures, cover, declaration, bodyImages } = verified;
   const musicSelection = music.name ? verified.applied : null;
   verifiedDrafts.set(contents, { text, layout, topics: topicsApplied, photoTopicLinks, pictures, cover, declaration, bodyImages, musicSelection, contentType: type });

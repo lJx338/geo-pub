@@ -35,6 +35,8 @@ const bodyInspection = `
           const element = node instanceof Element ? node : node.parentElement;
           if (node instanceof Element && node.matches('.ProseMirror-widget,script,style,template')) return NodeFilter.FILTER_REJECT;
           if (!rendered) return NodeFilter.FILTER_ACCEPT;
+          // The photo toolbar contributes “编辑搜图” per image. Keep the caption and article text.
+          if (node instanceof Element && node.matches('.pgc-image .editor-image-menu')) return NodeFilter.FILTER_REJECT;
           const style = getComputedStyle(element);
           if (style.display === 'none' || style.contentVisibility === 'hidden' || style.opacity === '0') return NodeFilter.FILTER_REJECT;
           return style.visibility === 'visible' ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
@@ -449,7 +451,7 @@ async function inspectToutiaoCoverUpload(webContents: WebContents): Promise<Tout
       && confirm.getAttribute('aria-disabled') !== 'true';
     const progressNodes = [...root.querySelectorAll('[role="progressbar"],[class*="progress"],[class*="Progress"]')];
     const activeProgress = progressNodes.some((node) => {
-      const value = Number(node.getAttribute('aria-valuenow'));
+      const value = Number(node.getAttribute('aria-valuenow') ?? NaN);
       if (Number.isFinite(value)) return value < 100;
       const parentWidth = node.getBoundingClientRect().width;
       if (parentWidth <= 0) return false;
@@ -500,20 +502,23 @@ async function locateToutiaoCoverFileInput(webContents: WebContents): Promise<st
   return await webContents.executeJavaScript(`(() => {
     const marker = 'data-geo-desktop-cover-file';
     document.querySelectorAll('[' + marker + ']').forEach((element) => element.removeAttribute(marker));
-    const candidates = [
-      ...document.querySelectorAll('.upload-btn input[type="file"]'),
-      ...document.querySelectorAll('input[type="file"]'),
-    ].filter((element, index, all) => all.indexOf(element) === index);
-    const target = candidates.find((input) => {
-      if (!(input instanceof HTMLInputElement)) return false;
-      const accept = String(input.getAttribute('accept') || '').toLowerCase();
-      return (!accept || accept.includes('image') || accept.includes('.jpg') || accept.includes('.png'))
-        && Boolean(input.closest('.upload-btn,.btn-upload-handle,.btns-wrapper'));
-    }) || candidates.find((input) => {
-      if (!(input instanceof HTMLInputElement)) return false;
-      const accept = String(input.getAttribute('accept') || '').toLowerCase();
-      return !accept || accept.includes('image') || accept.includes('.jpg') || accept.includes('.png');
-    });
+    const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+    const local = [...document.querySelectorAll('button,[role="button"]')].find(e => visible(e) && e.innerText.trim() === '本地上传');
+    if (!local) {
+      const tab = [...document.querySelectorAll('[role="tab"],li,span,div')].reverse().find(e => visible(e) &&
+        e.innerText.trim() === '上传图片' && e.closest('[role="dialog"],[class*="modal" i],[class*="drawer" i],[class*="tab" i]'));
+      tab?.click();
+      return '';
+    }
+    let target;
+    for (let root = local; root && root !== document.body; root = root.parentElement) {
+      if (root.querySelector('[contenteditable="true"],.ProseMirror')) break;
+      const files = [...root.querySelectorAll('input[type="file"]')].filter(e => !e.disabled && (!e.accept || /image|jpg|jpeg|png/i.test(e.accept)));
+      if (files.length) {
+        if (files.length === 1) target = files[0];
+        break;
+      }
+    }
     if (!(target instanceof HTMLInputElement)) return '';
     target.setAttribute(marker, 'true');
     return '[' + marker + '="true"]';

@@ -86,11 +86,17 @@ try {
   const article = await fill('article');
   assert.equal(article.verified,true);
   assert.equal(article.music,'舒缓轻音乐');
+  assert.match(await win.locator('#declaration').innerText(), /内容由AI生成/);
   assert.equal(await win.evaluate(() => window.bodyPasted), true);
   assert.deepEqual(article.topicsApplied, expectedTopics);
   assert.deepEqual(await win.locator('.topicSelector-fixture .topicText-fixture').allTextContents(), ['#水球训练', '#深圳体育']);
   assert.doesNotMatch(await win.locator('[contenteditable]').innerText(), /水球训练|深圳体育/);
   assert.match((await publish()).message,/已提交审核/);
+
+  const noDeclaration = await fill('article', 'no-declaration', { ...doc, tags: [] });
+  assert.equal(noDeclaration.verified, true);
+  assert.equal((await win.locator('.ProseMirror').innerText()).replace(/\s/g, ''), '测试段落测试标题');
+  assert.equal(await win.evaluate(() => window.submissions || 0), 0);
 
   await fill('image_text');
   await win.locator('[contenteditable] [data-mention="#"]').evaluate(element => element.replaceWith(element.textContent));

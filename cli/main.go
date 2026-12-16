@@ -29,7 +29,7 @@ const (
 	maxResponseSize = 5 * 1024 * 1024
 )
 
-var version = "1.0.25"
+var version = "1.0.26"
 var buildMode = "production"
 
 var platforms = map[string]bool{
@@ -250,6 +250,9 @@ func run(args []string) (string, json.RawMessage, error) {
 	case "show":
 		return call(command, controlRequest{Action: "app.show"}, defaultTimeout)
 	case "open", "login", "inspect":
+		if command == "inspect" && len(args) == 2 && args[1] == "--management" && (args[0] == "toutiao" || args[0] == "penguin") {
+			return call(command, controlRequest{Action: "platform.management", Platform: args[0]}, platformTimeout)
+		}
 		if len(args) != 1 || !platforms[args[0]] {
 			return command, nil, usageError("平台必须是 baijia、toutiao、zhihu、penguin、sohu、netease、wechat、lieju 或 douyin")
 		}
@@ -306,9 +309,9 @@ func run(args []string) (string, json.RawMessage, error) {
 		return runTopic(args)
 	default:
 		if !isDevelopmentBuild() {
-			return command, nil, usageError("命令：doctor | project current|create|update | content list|save|import-material | material pending|get|analyze | topic reserve|release|use|variant | instructions --json | schema --json | start | status | login <platform> | inspect <platform> | validate/fill/publish [--input file.json] | version")
+			return command, nil, usageError("命令：doctor | project current|create|update | content list|save|import-material | material pending|get|analyze | topic reserve|release|use|variant | instructions --json | schema --json | start | status | login <platform> | inspect <platform> [--management (toutiao/penguin)] | validate/fill/publish [--input file.json] | version")
 		}
-		return command, nil, usageError("命令：discover | doctor | projects | project current|select|create|update|archive | content list|save|import-material | topic reserve|release|use|variant | instructions --json | schema --json | platforms | start | status | show | open <platform> | login <platform> | inspect <platform> | validate/fill/publish [--input file.json] | version")
+		return command, nil, usageError("命令：discover | doctor | projects | project current|select|create|update|archive | content list|save|import-material | topic reserve|release|use|variant | instructions --json | schema --json | platforms | start | status | show | open <platform> | login <platform> | inspect <platform> [--management (toutiao/penguin)] | validate/fill/publish [--input file.json] | version")
 	}
 }
 

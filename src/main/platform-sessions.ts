@@ -10,7 +10,7 @@ import { fillBaijiaDraft } from './baijia-adapter.js';
 import { diagnosticError } from './diagnostics.js';
 import { fillNeteaseDraft } from './netease-adapter.js';
 import { fillPenguinDraft } from './penguin-adapter.js';
-import { publishFilledDraft, withPublishEvidence, type PublishResult } from './publish-adapter.js';
+import { TOUTIAO_ARTICLES_URL, PENGUIN_ARTICLES_URL, publishFilledDraft, withPublishEvidence, type PublishResult } from './publish-adapter.js';
 import { fillSohuDraft } from './sohu-adapter.js';
 import { evidenceDirectory } from './runtime-paths.js';
 import { setupStealthInjection, setupStealthSession, setupStealthUserAgent } from './stealth.js';
@@ -609,6 +609,56 @@ export class PlatformSessions {
       if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
       if (this.background?.host === 'background') this.attachBackground(this.background);
     }
+  }
+
+  // Inspect recent submissions without navigating the editor or changing its draft.
+  async inspectManagement(platform: 'penguin' | 'toutiao') {
+    return this.runExclusive(async () => {
+      this.ensureProject();
+      const managed = await this.createView(platform, 'background');
+      const contents = managed.view.webContents;
+      const url = platform === 'penguin' ? PENGUIN_ARTICLES_URL : TOUTIAO_ARTICLES_URL;
+      this.attachBackground(managed);
+      const timeout = setTimeout(() => {
+        if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+      }, 60_000);
+      try {
+        await this.executionHost.prepare(contents);
+        await contents.loadURL(url);
+        let text = '', previous = '';
+        for (let attempt = 0; attempt < 40; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          const current = new URL(contents.getURL());
+          if (current.origin !== new URL(url).origin || current.pathname.replace(/\/$/, '') !== new URL(url).pathname) {
+            throw new Error('未进入作品管理页，请检查平台登录状态');
+          }
+          text = await contents.executeJavaScript("document.body.innerText.slice(0, 5000)");
+          if (platform === 'toutiao' && /状态[：:]\s*已发布/.test(text) && !/状态[：:]\s*全部/.test(text)) {
+            await contents.executeJavaScript(`(() => {
+              const visible = [...document.querySelectorAll('div,span,li')].filter(e => e.getClientRects().length);
+              const options = visible.find(e => e.innerText.replace(/\\s/g,'') === '全部已发布审核中未通过仅我可见');
+              const all = options && [...options.querySelectorAll('*')].find(e => e.innerText?.trim() === '全部');
+              const filter = visible.reverse().find(e => e.innerText.replace(/\\s/g,'') === '状态：已发布');
+              (all || filter)?.click();
+            })()`);
+            continue;
+          }
+          if (attempt >= 5 && previous === text && /共\s*\d+\s*条内容|暂无内容|没有符合条件|未发现符合条件/.test(text)) break;
+          previous = text;
+        }
+        if (!/共\s*\d+\s*条内容|暂无内容|没有符合条件|未发现符合条件/.test(text)) {
+          throw new Error('未能确认作品管理列表加载完成');
+        }
+        return { platform, projectId: this.projectId, url, textStart: text };
+      } finally {
+        clearTimeout(timeout);
+        managed.cancelled = true;
+        this.removeCookieSubscription(managed);
+        this.executionHost.detach(managed.view);
+        if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+        if (this.background?.host === 'background') this.attachBackground(this.background);
+      }
+    });
   }
 
   async inspect(platform: Platform): Promise<PlatformStatus & { textStart: string; controls: unknown[]; editables: unknown[]; buttons: unknown[]; dialogs: unknown[]; storageEntryCount: number; attentionRequired: AttentionRequired | null }> {

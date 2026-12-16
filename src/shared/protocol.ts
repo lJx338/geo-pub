@@ -82,6 +82,7 @@ export const controlRequestSchema = z.discriminatedUnion('action', [
   requestBase.extend({ action: z.literal('topic.variant'), projectId: z.string().uuid(), topicId: z.string().min(1), item: z.record(z.string(), z.unknown()) }),
   requestBase.extend({ action: z.literal('app.show') }),
   requestBase.extend({ action: z.literal('platform.open'), platform: platformSchema }),
+  requestBase.extend({ action: z.literal('platform.management'), platform: z.enum(['toutiao', 'penguin']) }),
   requestBase.extend({ action: z.literal('platform.inspect'), platform: platformSchema }),
   requestBase.extend({
     action: z.literal('draft.fill'),

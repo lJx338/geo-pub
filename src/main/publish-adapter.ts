@@ -1,3 +1,4 @@
+import { readPenguinContent } from './penguin-adapter.js';
 import type { WebContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import type { Platform as AnyPlatform } from '../shared/protocol.js';
@@ -49,8 +50,8 @@ interface DraftContentState { title: string; body: string }
 const normalizeContent = (value: string): string => value.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
 const compactContent = (value: string): string => normalizeContent(value).replace(/[\s\u200b-\u200d\ufeff]/g, '');
 const compactTitle = (value: string): string => compactContent(value).toLocaleLowerCase();
-const TOUTIAO_ARTICLES_URL = 'https://mp.toutiao.com/profile_v4/graphic/articles';
-const PENGUIN_ARTICLES_URL = 'https://om.qq.com/article/articleManage';
+export const TOUTIAO_ARTICLES_URL = 'https://mp.toutiao.com/profile_v4/manage/content/all';
+export const PENGUIN_ARTICLES_URL = 'https://om.qq.com/main/management/articleManage';
 
 export function draftContentMatches(expectedTitle: string, expectedBody: string, actual: DraftContentState): boolean {
   const normalizedExpectedBody = compactContent(expectedBody);
@@ -96,7 +97,7 @@ const confirmTexts: Record<Platform, string[]> = {
   baijia: ['确认发布', '确定发布', '确定', '确认'],
   toutiao: ['确认发布'],
   zhihu: ['发布', '确认发布'],
-  penguin: ['确认发布', '确定发布', '确定', '确认'],
+  penguin: ['确认发布', '确定发布'],
   sohu: ['确认发布', '确定发布', '确定', '确认'],
   netease: ['继续发布', '确认发布', '确定发布', '确认提交', '确定', '确认'],
 };
@@ -368,9 +369,40 @@ async function reconcileToutiaoPublishedArticle(webContents: WebContents, title:
 }
 
 function isPenguinManagementPage(state: PageState): boolean {
-  const url = state.url.toLocaleLowerCase();
-  return /\/(?:article\/articlemanage|management\/articlemanage|articlemanage)(?:[/?#]|$)/.test(url)
-    || (!url.includes('/creation/article') && /作品管理|内容管理/.test(`${state.pageTitle} ${state.text}`));
+  // The sidebar on the video asset page also contains “内容管理”.
+  return /^https:\/\/om\.qq\.com\/(?:main\/management\/articleManage|article\/articleManage|main\/contentManage)\/?(?:[?#]|$)/i.test(state.url);
+}
+
+async function penguinImageDeclarationOpen(webContents: WebContents): Promise<boolean> {
+  return webContents.executeJavaScript(`(() => {
+    const dialogs = document.querySelectorAll('.omui-dialog-wrapper.open,[role="dialog"],[aria-modal="true"]');
+    return [...dialogs].some(dialog => dialog.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+      && !dialog.closest('[contenteditable=true]')
+      && /AI生成声明/.test(dialog.innerText.replace(/\\s+/g, ''))
+      && (dialog.querySelector('#ai_declaration_part_image') || dialog.innerText.includes('图片素材')));
+  })()`);
+}
+
+// A similarly named test post or another row's review status cannot confirm this submission.
+async function hasPenguinReceipt(webContents: WebContents, state: PageState, title: string): Promise<boolean> {
+  if (!isPenguinManagementPage(state)) return false;
+  return webContents.executeJavaScript(`(() => {
+    if (location.href !== ${JSON.stringify(state.url)}) return false;
+    const compact = text => text.replace(/\\s+/g, '');
+    const expected = compact(${JSON.stringify(title)});
+    const matches = [...document.querySelectorAll('a,span,div,p,td,h2,h3,h4')].filter(node =>
+      node.getClientRects().length && compact(node.innerText) === expected
+      && ![...node.children].some(child => compact(child.innerText || '') === expected));
+    if (matches.length !== 1) return false;
+    let row = matches[0].parentElement;
+    for (let depth = 0; row && depth < 6; depth++, row = row.parentElement) {
+      if (row.matches('main,body') || row.querySelectorAll('article,tr,[role="row"],[class*="article-title"]').length > 1) break;
+      const statuses = row.innerText.split('\\n').map(s => s.trim()).filter(s => /^(已发布|加工中|处理中|发布中|审核中|待审核|未通过|发布失败|草稿)$/.test(s));
+      if (statuses.length) return statuses.length === 1 && !/未通过|失败|草稿/.test(statuses[0]);
+      if (row.matches('article,tr,li,[role="row"]')) break;
+    }
+    return false;
+  })()`);
 }
 
 async function reconcilePenguinPublishedArticle(webContents: WebContents, title: string): Promise<ReconciliationResult> {
@@ -378,7 +410,7 @@ async function reconcilePenguinPublishedArticle(webContents: WebContents, title:
   try {
     const current = await pageStateWithRetry(webContents);
     last = current;
-    if (isPublishSuccess('penguin', current, title)) return { match: current, last };
+    if (await hasPenguinReceipt(webContents, current, title)) return { match: current, last };
 
     if (!isPenguinManagementPage(current)) {
       await webContents.loadURL(PENGUIN_ARTICLES_URL);
@@ -394,7 +426,7 @@ async function reconcilePenguinPublishedArticle(webContents: WebContents, title:
     try {
       const state = await pageStateWithRetry(webContents);
       last = state;
-      if (isPublishSuccess('penguin', state, title)) return { match: state, last };
+      if (await hasPenguinReceipt(webContents, state, title)) return { match: state, last };
     } catch (error) {
       if (!isTransientPageReadError(error)) return { match: null, last };
     }
@@ -467,6 +499,11 @@ export async function publishFilledDraft(webContents: WebContents, platform: Pla
       contentMismatch = describeToutiaoContentMismatch(verification);
       toutiaoContent = { stage: 'before_publish', checks: [{ method: 'read', writePath: null, ...verification.check }] };
     }
+  } else if (html && platform === 'penguin') {
+    const verification = await readPenguinContent(webContents, title, html);
+    if (!verification.titleFilled || verification.bodyVerificationSource !== 'editor' || !verification.formatVerification.preserved) {
+      contentMismatch = '企鹅号标题、正文或正文图片数量与稿件不一致';
+    }
   } else if (html && (platform === 'baijia' || platform === 'netease' || platform === 'zhihu')) {
     const verification = await verifyDraftContent(webContents, platform, title, html);
     if (!verification.matches) contentMismatch = `标题=${normalizeContent(verification.actual.title) === normalizeContent(title)}，正文长度=${verification.actual.body.length}/${verification.expectedBodyLength}`;
@@ -481,6 +518,14 @@ export async function publishFilledDraft(webContents: WebContents, platform: Pla
     };
   }
   if (platform === 'zhihu') return await publishZhihuDraft(webContents, title);
+  const pendingImages = (state: PageState, primaryClicked: boolean, confirmationClicked: boolean): PublishResult => ({
+    status: 'action_required', platform, title, stage: 'ai_declaration', errorCode: 'PENGUIN_IMAGE_DECLARATION_REQUIRED',
+    message: '请在企鹅号“AI生成声明”弹窗中按实际来源勾选图片并提交。已保留当前页面，请勿重复发起发布。',
+    url: state.url, pageText: state.text.slice(0, 1000), primaryClicked, confirmationClicked,
+  });
+  if (platform === 'penguin' && await penguinImageDeclarationOpen(webContents)) {
+    return pendingImages(await pageStateWithRetry(webContents), false, false);
+  }
   const config = primaryConfig[platform];
   const primaryClicked = platform === 'toutiao'
     ? await clickVisibleDom(webContents, config.texts, config.excludes, config.selector || 'button,[role="button"],li')
@@ -500,7 +545,10 @@ export async function publishFilledDraft(webContents: WebContents, platform: Pla
   for (let attempt = 0; attempt < 120; attempt += 1) {
     await delay(attempt === 0 ? 1500 : 1000);
     state = await pageStateWithRetry(webContents);
-    if (isPublishSuccess(platform, state, title)) {
+    if (platform === 'penguin' && await penguinImageDeclarationOpen(webContents)) {
+      return pendingImages(state, primaryClicked, confirmationClicked);
+    }
+    if (platform === 'penguin' ? await hasPenguinReceipt(webContents, state, title) : isPublishSuccess(platform, state, title)) {
       return { status: 'success', platform, title, stage: 'success', message: '文章已提交并在发布结果页确认', url: state.url, pageText: state.text.slice(0, 1000), primaryClicked, confirmationClicked };
     }
     const blocked = await blocker(webContents, state);
@@ -548,12 +596,14 @@ export async function publishFilledDraft(webContents: WebContents, platform: Pla
     ? `网易号发布结果未确认（检测已观察=${neteasePreflightObserved}，第二阶段点击=${neteaseSecondPublishClicked}），已停止操作，禁止自动重发`
     : '点击发布后未检测到明确成功结果，已停止操作，禁止自动重发';
   if (platform === 'penguin') {
+    if (await penguinImageDeclarationOpen(webContents)) return pendingImages(state, primaryClicked, confirmationClicked);
     const reconciliation = await reconcilePenguinPublishedArticle(webContents, title);
     if (reconciliation.match) {
       return { status: 'success', platform, title, stage: 'management_reconcile', message: '已在企鹅号作品管理页核验发布结果', url: reconciliation.match.url, pageText: reconciliation.match.text.slice(0, 1000), primaryClicked, confirmationClicked };
     }
     const evidenceState = reconciliation.last ?? state;
-    return { status: 'result_uncertain', platform, title, stage: 'result_check', message: '已复核企鹅号作品管理页，但暂未找到匹配文章，停止自动重试', url: evidenceState.url, pageText: evidenceState.text.slice(0, 1000), primaryClicked, confirmationClicked };
+    const detail = isPenguinManagementPage(evidenceState) ? '企鹅号文章管理页未找到匹配回执' : '未能打开企鹅号文章管理页';
+    return { status: 'result_uncertain', platform, title, stage: 'result_check', message: detail + '，请人工核对，禁止自动重发', url: evidenceState.url, pageText: evidenceState.text.slice(0, 1000), primaryClicked, confirmationClicked };
   }
   return { status: 'result_uncertain', platform, title, stage: 'result_check', message, url: state.url, pageText: state.text.slice(0, 1000), primaryClicked, confirmationClicked };
 }
