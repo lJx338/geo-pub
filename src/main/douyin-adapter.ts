@@ -398,20 +398,36 @@ export async function fillDouyinDraft(contents: WebContents, doc: ArticleDocumen
     if (block.type === 'list') return block.items;
     return block.type === 'divider' ? '' : block.text;
   }).join('') + disclosure : body;
+  let mismatches: string[] = [];
   const verified = await until(async () => {
     const s = await snapshot();
     if (s.error) throw new Error('DOUYIN_VALIDATION_FAILED: ' + s.error);
-    const galleryMatches = type === 'article' || (expectedPictures.length === s.pictures.length
-      && expectedPictures.every((v, i) => v === s.pictures[i]) && s.cover === expectedPictures[0]);
-    if (s.title === doc.title && compact(s.text) === compact(expectedText + s.topicText) && galleryMatches && s.cover
-      && JSON.stringify(s.topics) === JSON.stringify(topicsApplied)
-      && JSON.stringify(s.photoTopicLinks) === JSON.stringify(photoTopicLinks)
-      && (!expectedLayout || (s.layout.headings === expectedLayout.headings
-        && s.layout.lists === expectedLayout.lists && s.layout.quotes === expectedLayout.quotes))
-      && s.bodyImages === (rendered?.structuralExpectations.images ?? 0)
-      && (!music.name || s.applied.includes(music.name))
-      && (!settings.aiGenerated || discloseInArticle || /内容由\s*AI\s*生成/i.test(s.declaration))) return s;
-  }, 6000, 'DOUYIN_READBACK_FAILED: 标题、正文或排版、话题、图片顺序、封面、配乐或声明与稿件不符');
+    // Report only the last snapshot's differing fields and counts, never the draft itself.
+    mismatches = [];
+    const checkCount = (label: string, expected: number, actual: number) => {
+      if (expected !== actual) mismatches.push(`${label}（预期 ${expected}，读到 ${actual}）`);
+    };
+    if (s.title !== doc.title) mismatches.push('标题');
+    const expected = compact(expectedText + s.topicText);
+    const actual = compact(s.text);
+    if (actual !== expected) {
+      if (actual.length === expected.length) mismatches.push('正文内容');
+      else checkCount('正文字符数', expected.length, actual.length);
+    }
+    if (expectedLayout) {
+      checkCount('小标题数', expectedLayout.headings, s.layout.headings);
+      checkCount('列表数', expectedLayout.lists, s.layout.lists);
+      checkCount('引用数', expectedLayout.quotes, s.layout.quotes);
+    }
+    checkCount('正文图片数', expectedLayout?.images ?? 0, s.bodyImages);
+    if (type === 'image_text' && JSON.stringify(s.pictures) !== JSON.stringify(expectedPictures)) mismatches.push('图文图片或顺序');
+    if (!s.cover || (type === 'image_text' && s.cover !== expectedPictures[0])) mismatches.push('封面');
+    if (JSON.stringify(s.topics) !== JSON.stringify(topicsApplied)
+      || JSON.stringify(s.photoTopicLinks) !== JSON.stringify(photoTopicLinks)) mismatches.push('话题');
+    if (music.name && !s.applied.includes(music.name)) mismatches.push('配乐');
+    if (settings.aiGenerated && !discloseInArticle && !/内容由\s*AI\s*生成/i.test(s.declaration)) mismatches.push('AI 声明');
+    if (!mismatches.length) return s;
+  }, 6000, () => `DOUYIN_READBACK_FAILED: 以下项目与稿件不符：${mismatches.join('、')}`);
   const { text, layout, pictures, cover, declaration, bodyImages } = verified;
   const musicSelection = music.name ? verified.applied : null;
   verifiedDrafts.set(contents, { text, layout, topics: topicsApplied, photoTopicLinks, pictures, cover, declaration, bodyImages, musicSelection, contentType: type });

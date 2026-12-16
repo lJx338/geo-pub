@@ -136,10 +136,30 @@ function showEditor(photo) {
   wireTopics(photo);
   const body = editor.querySelector('[contenteditable]');
   body.className = photo ? 'editor-kit-container' : 'ProseMirror';
+  const illustrated = mode === 'article-image' || mode === 'article-image-loss';
+  if (illustrated) body.insertAdjacentHTML('beforebegin', '<textarea placeholder="添加内容摘要"></textarea>');
   body.addEventListener('paste', event => {
     event.preventDefault();
     document.execCommand(photo ? 'insertText' : 'insertHTML', false,
       event.clipboardData.getData(photo ? 'text/plain' : 'text/html'));
+    if (illustrated) {
+      const image = body.querySelector('img');
+      image.insertAdjacentHTML('afterend', '<span contenteditable="false">点击输入图片描述（最多30字）</span>');
+      const widget = document.createElement('span');
+      widget.contentEditable = 'false';
+      image.replaceWith(widget);
+      widget.append(image);
+      widget.insertAdjacentHTML('beforeend', '<button><span>编辑图片</span></button>');
+      const separator = image.cloneNode();
+      separator.className = 'ProseMirror-separator';
+      widget.after(separator);
+      if (mode === 'article-image-loss') {
+        body.querySelector('blockquote').remove();
+        separator.nextElementSibling.remove();
+        separator.remove();
+        widget.remove();
+      }
+    }
     window.bodyPasted = true;
   });
   editor.querySelector('[type=file]').onchange = event => {

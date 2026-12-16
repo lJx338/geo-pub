@@ -92,6 +92,33 @@ try {
   assert.doesNotMatch(await win.locator('[contenteditable]').innerText(), /水球训练|深圳体育/);
   assert.match((await publish()).message,/已提交审核/);
 
+  const illustrated = { ...doc, tags: [], blocks: [
+    ...doc.blocks,
+    { type: 'image', src: 'data:image/png;base64,' + (await readFile('build/appx/Square44x44Logo.png')).toString('base64'), caption: '配图说明' },
+    { type: 'paragraph', text: '点击输入图片描述（最多30字）' },
+    { type: 'list', ordered: false, items: ['第一项', '第二项'] },
+    { type: 'quote', text: '正文引用' },
+  ] };
+  assert.equal((await fill('article', 'article-image', illustrated)).verified, true);
+  assert.equal(await win.locator('textarea').inputValue(), '');
+  assert.match(await win.locator('.ProseMirror').innerText(), /编辑图片/);
+  await win.locator('.ProseMirror button').evaluate(button => button.remove());
+  assert.match((await publish()).message, /已提交审核/);
+
+  await fill('article', 'article-image', illustrated);
+  await win.getByText('配图说明', { exact: true }).evaluate(caption => { caption.textContent = '修改说明'; });
+  const changedCaption = await publish();
+  assert.equal(changedCaption.errorCode, 'DOUYIN_PUBLISH_BODY');
+  assert.equal(changedCaption.primaryClicked, false);
+  assert.equal(await win.evaluate(() => window.submissions || 0), 0);
+
+  await assert.rejects(fill('article', 'article-image-loss', illustrated), error => {
+    assert.match(error.message, /DOUYIN_READBACK_FAILED: .*正文字符数.*引用数（预期 1，读到 0）.*正文图片数（预期 1，读到 0）/);
+    assert.doesNotMatch(error.message, /配图说明|正文引用|测试段落|封面|配乐/);
+    return true;
+  });
+  assert.equal(await win.evaluate(() => window.submissions || 0), 0);
+
   await fill('image_text');
   await win.locator('[contenteditable] [data-mention="#"]').evaluate(element => element.replaceWith(element.textContent));
   const plainTopic = await publish();
