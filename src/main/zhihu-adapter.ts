@@ -107,7 +107,7 @@ export async function ensureZhihuEditorInputFocus(webContents: WebContents): Pro
       if (!endBlock) {
         endBlock = body.lastElementChild || body;
         while (endBlock.lastElementChild && endBlock.lastElementChild.tagName !== 'BR') endBlock = endBlock.lastElementChild;
-        if (endBlock.tagName === 'HR') endBlock = body;
+        if (endBlock.tagName === 'HR' || endBlock.tagName === 'BR') endBlock = body;
       }
       const remaining = document.createRange();
       remaining.selectNodeContents(body);
@@ -180,13 +180,19 @@ export async function waitForEditorCommit(webContents: WebContents, expectedText
   throw new Error('ZHIHU_EDITOR_COMMIT_TIMEOUT: 知乎正文未确认完整写入，已停止以避免发布不完整内容');
 }
 
+// Injected into Chromium for both whole-editor and selection-boundary checks.
+function hasZhihuContent(root: HTMLElement | DocumentFragment): boolean {
+  return Boolean((root.textContent || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim()
+    || root.querySelector('img,hr,video,audio,iframe,embed,object,canvas,svg,[contenteditable="false"]'));
+}
+
 async function waitForEditorEmpty(webContents: WebContents, timeoutMs = 12_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let stableSamples = 0;
   while (Date.now() < deadline) {
     const empty = await webContents.executeJavaScript(`(() => {
       const body = document.querySelector(${JSON.stringify(BODY_SELECTOR)});
-      return body instanceof HTMLElement && !String(body.innerText || body.textContent || '').replace(/[\\u200b-\\u200d\\ufeff]/g, '').trim();
+      return body instanceof HTMLElement && body.isContentEditable && !(${hasZhihuContent.toString()})(body);
     })()`);
     stableSamples = empty ? stableSamples + 1 : 0;
     if (stableSamples >= 3) return;
@@ -199,12 +205,15 @@ async function waitForEditorEmpty(webContents: WebContents, timeoutMs = 12_000):
 // Never send Backspace until the selection is confined to the complete body.
 export async function clearZhihuEditor(webContents: WebContents): Promise<void> {
   await withDebugger(webContents, async () => {
+    let reason = '';
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const point = await webContents.executeJavaScript(`(() => {
         window.getSelection()?.removeAllRanges();
         const body = document.querySelector(${JSON.stringify(BODY_SELECTOR)});
         if (!(body instanceof HTMLElement) || !body.isContentEditable) return null;
-        body.scrollIntoView({ block: 'start', inline: 'nearest' });
+        // Aligning a one-line Draft.js editor to the top hides it under the fixed toolbar.
+        const short = body.getBoundingClientRect().height < innerHeight;
+        body.scrollIntoView({ block: short ? 'center' : 'start', inline: 'nearest', behavior: 'instant' });
         const rect = body.getBoundingClientRect();
         const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
         const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
@@ -216,12 +225,22 @@ export async function clearZhihuEditor(webContents: WebContents): Promise<void> 
             const x = left + (right - left) * fx, y = top + (bottom - top) * fy;
             const hit = document.elementFromPoint(x, y);
             if (hit instanceof HTMLElement && body.contains(hit) && hit.isContentEditable
-              && hit.closest('[contenteditable="true"]') === body) return { x, y };
+              && hit.closest('[contenteditable="true"]') === body) {
+              return { x, y, empty: !(${hasZhihuContent.toString()})(body) };
+            }
           }
         }
         return null;
       })()`);
-      if (point) {
+      if (!point) {
+        reason = '未找到可点击的正文区域';
+      } else if (point.empty) {
+        // A new draft has nothing to select. Verify the caret and allow delayed
+        // draft rendering to settle before the first insertion.
+        await ensureZhihuEditorInputFocus(webContents);
+        await waitForEditorEmpty(webContents);
+        return;
+      } else {
         await cdpClick(webContents, point);
         const focused = await webContents.executeJavaScript(`(() => {
           const body = document.querySelector(${JSON.stringify(BODY_SELECTOR)});
@@ -232,7 +251,10 @@ export async function clearZhihuEditor(webContents: WebContents): Promise<void> 
             && Boolean(selection?.anchorNode && selection.focusNode
               && body.contains(selection.anchorNode) && body.contains(selection.focusNode));
         })()`);
-        if (focused) {
+        const location = `(${Math.round(point.x)}, ${Math.round(point.y)})`;
+        if (!focused) {
+          reason = `点击 ${location} 后正文未获得焦点或光标`;
+        } else {
           const modifiers = process.platform === 'darwin' ? 4 : 2;
           await webContents.debugger.sendCommand('Input.dispatchKeyEvent', {
             type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers, commands: ['selectAll'],
@@ -252,8 +274,7 @@ export async function clearZhihuEditor(webContents: WebContents): Promise<void> 
             before.setEnd(range.startContainer, range.startOffset);
             const after = document.createRange(); after.selectNodeContents(body);
             after.setStart(range.endContainer, range.endOffset);
-            const hasContent = (fragment) => Boolean(String(fragment.textContent || '').replace(/[\\u200b-\\u200d\\ufeff]/g, '').trim()
-              || fragment.querySelector('img,hr,video,audio,iframe,[contenteditable="false"]'));
+            const hasContent = ${hasZhihuContent.toString()};
             return !hasContent(before.cloneContents()) && !hasContent(after.cloneContents());
           })()`);
           if (safe) {
@@ -266,12 +287,13 @@ export async function clearZhihuEditor(webContents: WebContents): Promise<void> 
             await waitForEditorEmpty(webContents);
             return;
           }
+          reason = `点击 ${location} 后全选范围异常或焦点丢失`;
         }
       }
       await webContents.executeJavaScript('window.getSelection()?.removeAllRanges()');
       await delay(120);
     }
-    throw new Error('ZHIHU_CLEAR_FAILED: 无法确认选区完整位于正文编辑器内，已停止删除和填充');
+    throw new Error(`ZHIHU_CLEAR_FAILED: ${reason}，已停止删除和填充`);
   });
 }
 

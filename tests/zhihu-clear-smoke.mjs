@@ -48,6 +48,46 @@ try {
     try { await global.clearEditor(BrowserWindow.getAllWindows()[0].webContents); return 'ok'; }
     catch (error) { return error.message; }
   });
+  const setupShort = async (content, mode = '') => {
+    await setup(mode);
+    await page.evaluate(html => {
+      document.querySelector('header').style.width = '100%';
+      const editor = document.querySelector('#editor');
+      editor.style.cssText = 'margin:250px 250px 950px 30px;min-height:28px';
+      editor.innerHTML = html;
+      window.keys = [];
+      document.addEventListener('keydown', e => window.keys.push(e.code));
+    }, content);
+  };
+  const blank = '<div data-block="true"><span><br></span></div>';
+  for (const zoom of [1, 0.8, 1.25, 1.5]) {
+    await setupShort(blank);
+    await app.evaluate(({ BrowserWindow }, zoom) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(zoom), zoom);
+    assert.equal(await clear(), 'ok', `empty editor below a fixed toolbar at zoom ${zoom}`);
+    assert.deepEqual(await page.evaluate(() => window.keys.filter(key => ['KeyA', 'Backspace'].includes(key))), []);
+    assert.equal(await page.evaluate(() => window.deletes), 0);
+  }
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(1));
+  for (const markup of ['<br>', '\u200b&nbsp;']) {
+    await setupShort(markup);
+    assert.equal(await clear(), 'ok', 'empty editor with only a placeholder');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'editor');
+    assert.deepEqual(await page.evaluate(() => window.keys.filter(key => ['KeyA', 'Backspace'].includes(key))), []);
+  }
+  await setupShort('旧正文');
+  assert.equal(await clear(), 'ok', 'short existing draft below a fixed toolbar');
+  assert.equal((await page.locator('#editor').innerText()).trim(), '');
+  assert.ok(await page.evaluate(() => window.deletes > 0));
+  for (const html of ['<img width="20" height="20">', '<hr>', '<span contenteditable="false"></span>']) {
+    await setupShort(html, 'whole');
+    assert.match(await clear(), /ZHIHU_CLEAR_FAILED/, 'non-text content requires a safe selection');
+    assert.equal(await page.locator('#editor').innerHTML(), html);
+    assert.equal(await page.evaluate(() => window.deletes), 0);
+  }
+  await setupShort(blank);
+  await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;z-index:100;background:white">遮挡层</div>'));
+  assert.match(await clear(), /ZHIHU_CLEAR_FAILED/);
+  assert.deepEqual(await page.evaluate(() => window.keys), []);
   for (const zoom of [0.8, 1, 1.5]) {
     await setup();
     await app.evaluate(({ BrowserWindow }, zoom) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(zoom), zoom);
@@ -72,7 +112,7 @@ try {
   await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;z-index:100;background:white">遮挡层</div>'));
   assert.match(await clear(), /ZHIHU_CLEAR_FAILED/);
   assert.equal(await page.evaluate(() => window.deletes), 0);
-  console.log('Zhihu clear smoke passed: long articles, zoom, page-wide/partial selection, focus loss, recovery, overlay.');
+  console.log('Zhihu clear smoke passed: blank, short, media-only and long drafts, zoom, selection, focus loss, recovery, overlay.');
 } finally {
   if (app) await app.close();
   await rm(directory, { recursive: true, force: true });

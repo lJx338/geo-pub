@@ -13,7 +13,7 @@ try {
   const adapterPath = join(directory, 'adapter.cjs');
   await build({ entryPoints: ['src/main/publish-adapter.ts'], outfile: adapterPath, bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
   const controlsPath = join(directory, 'controls.cjs');
-  await build({ stdin: { contents: "export { clickZhihuPublishControl } from './src/main/zhihu-publish-controls.ts'; export { ensureZhihuEditor } from './src/main/zhihu-adapter.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: controlsPath, bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
+  await build({ stdin: { contents: "export { clickZhihuPublishControl } from './src/main/zhihu-publish-controls.ts'; export { ensureZhihuEditor, fillZhihuDraft } from './src/main/zhihu-adapter.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: controlsPath, bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
   const entry = join(directory, 'main.cjs');
   await writeFile(entry, `const { app, BrowserWindow, session } = require('electron');
     global.fixtureAdapter = require(${JSON.stringify(adapterPath)});
@@ -54,6 +54,37 @@ try {
     finally { global.setTimeout = original; }
   }, adapterPath);
   const counts = () => page.evaluate(() => [window.primaryCount, window.confirmationCount]);
+
+  // Reproduce the zero-word draft with a one-line editor and a fixed toolbar.
+  // Exercise real Chromium input through draft verification and a single local submit.
+  await setup("history.replaceState({}, '', '/p/42');");
+  await page.locator('#editor').evaluate(editor => {
+    editor.outerHTML = `<header style="position:fixed;inset:0 0 auto;height:98px;background:white">工具栏</header>
+      <textarea placeholder="请输入标题" style="margin-top:240px"></textarea>
+      <div id="editor" class="public-DraftEditor-content" role="textbox" contenteditable="true"
+        style="height:28px;margin-bottom:960px"><div data-block="true"><span><br></span></div></div>
+      <span>字数：0</span>
+      <section><span>添加封面</span><button>添加文章封面</button>
+        <input type="file" accept="image/png" hidden><img width="150" height="100"></section>`;
+    document.querySelector('section input').onchange = event => {
+      document.querySelector('section img').src = URL.createObjectURL(event.target.files[0]);
+    };
+  });
+  const draft = await app.evaluate(async ({ BrowserWindow }, coverPath) => {
+    const original = global.setTimeout;
+    global.setTimeout = (fn, ms, ...args) => original(fn, Math.min(ms, 10), ...args);
+    try {
+      return await global.fixtureControls.fillZhihuDraft(BrowserWindow.getAllWindows()[0].webContents,
+        '测试文章', '<p>测试正文只写一次</p>', [], coverPath);
+    } finally { global.setTimeout = original; }
+  }, resolve('build/icon.png'));
+  assert.equal(draft.draftStateVerified, true);
+  assert.equal(draft.coverStatus, 'applied');
+  assert.equal(await page.locator('textarea').inputValue(), '测试文章');
+  assert.equal(await page.locator('#editor').innerText(), '测试正文只写一次');
+  assert.deepEqual(await counts(), [0, 0]);
+  assert.equal((await run()).status, 'success');
+  assert.deepEqual(await counts(), [1, 0]);
 
   for (const zoom of [0.8, 1, 1.25, 1.5]) {
     await setup("history.replaceState({}, '', '/p/42');");
