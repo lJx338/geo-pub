@@ -30,6 +30,27 @@ describe('pre-publish content verification', () => {
   });
 });
 
+describe('Sohu AI declaration before publishing', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it.each([false, true])('stops before sending any publish input when selected=false (found=%s)', async (found) => {
+    vi.useFakeTimers();
+    const webContents = {
+      executeJavaScript: vi.fn(async (script: string) => script.includes('含有AI生成内容')
+        ? { found, selected: false }
+        : { url: 'https://mp.sohu.com/mpfe/v4/contentManagement/news/addarticle', text: '发布' }),
+      sendInputEvent: vi.fn(),
+    };
+    const result = publishFilledDraft(webContents as never, 'sohu', '测试文章');
+    await vi.runAllTimersAsync();
+    expect(await result).toMatchObject({
+      status: 'action_required', stage: 'ai_declaration', errorCode: 'SOHU_AI_DECLARATION_REQUIRED',
+      primaryClicked: false, confirmationClicked: false,
+    });
+    expect(webContents.sendInputEvent).not.toHaveBeenCalled();
+  });
+});
+
 describe('publish result reconciliation', () => {
   it('recognizes Toutiao graphic articles page with matching audited article', () => {
     expect(isPublishSuccess('toutiao', {

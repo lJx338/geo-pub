@@ -1,4 +1,5 @@
 import { readPenguinContent } from './penguin-adapter.js';
+import { ensureSohuDeclaration, readSohuDeclaration } from './sohu-adapter.js';
 import type { WebContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import type { Platform as AnyPlatform } from '../shared/protocol.js';
@@ -169,6 +170,7 @@ async function clickVisible(
   excludes: string[] = [],
   selector = 'button,[role="button"],li',
   dialogOnly = false,
+  beforeMouseDown?: () => Promise<boolean>,
 ): Promise<boolean> {
   const point = await webContents.executeJavaScript(`(() => {
     const normalize=(value)=>String(value||'').replace(/\\s+/g,' ').trim();
@@ -191,6 +193,7 @@ async function clickVisible(
   await delay(350);
   webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(point.x), y: Math.round(point.y) });
   await delay(120);
+  if (beforeMouseDown && !await beforeMouseDown()) return false;
   webContents.sendInputEvent({ type: 'mouseDown', x: Math.round(point.x), y: Math.round(point.y), button: 'left', clickCount: 1 });
   webContents.sendInputEvent({ type: 'mouseUp', x: Math.round(point.x), y: Math.round(point.y), button: 'left', clickCount: 1 });
   return true;
@@ -475,7 +478,7 @@ async function blocker(webContents: WebContents, state: PageState): Promise<stri
       const rect = element.getBoundingClientRect(); const style = getComputedStyle(element);
       return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
     })();
-    const pattern = /验证码|安全验证|滑块验证|扫码验证|账号异常|登录失效|请重新登录|标题不能为空|正文不能为空|请选择封面|请上传封面|内容不符合规范|发布失败|提交失败/;
+    const pattern = /验证码|安全验证|滑块验证|扫码验证|账号异常|登录失效|请重新登录|标题不能为空|正文不能为空|请选择封面|请上传封面|请(?:先)?(?:选择|勾选)(?:创作声明|必选声明)|内容不符合规范|发布失败|提交失败/;
     const selectors = [
       '[role="dialog"]', '[role="alert"]', '[role="status"]',
       '[class*="toast"]', '[class*="Toast"]', '[class*="message"]', '[class*="Message"]',
@@ -526,13 +529,34 @@ export async function publishFilledDraft(webContents: WebContents, platform: Pla
   if (platform === 'penguin' && await penguinImageDeclarationOpen(webContents)) {
     return pendingImages(await pageStateWithRetry(webContents), false, false);
   }
+  let beforeMouseDown: (() => Promise<boolean>) | undefined;
+  let declarationIssue = '';
+  if (platform === 'sohu') {
+    const declaration = await ensureSohuDeclaration(webContents);
+    if (!declaration.selected) {
+      declarationIssue = declaration.found ? '未能选中该选项' : '无法定位唯一的可见选项';
+    }
+    // Scrolling back to the publish button may trigger another form render.
+    beforeMouseDown = async () => {
+      if ((await readSohuDeclaration(webContents)).selected) return true;
+      declarationIssue = '发布前选中状态已失效';
+      return false;
+    };
+  }
   const config = primaryConfig[platform];
-  const primaryClicked = platform === 'toutiao'
+  const primaryClicked = !declarationIssue && (platform === 'toutiao'
     ? await clickVisibleDom(webContents, config.texts, config.excludes, config.selector || 'button,[role="button"],li')
       || await clickVisible(webContents, config.texts, config.excludes, config.selector || 'button,[role="button"],li')
-    : await clickVisible(webContents, config.texts, config.excludes, config.selector || 'button,[role="button"],li');
+    : await clickVisible(webContents, config.texts, config.excludes, config.selector || 'button,[role="button"],li', false, beforeMouseDown));
   if (!primaryClicked) {
     const state = await pageStateWithRetry(webContents);
+    if (declarationIssue) {
+      return {
+        status: 'action_required', platform, title, stage: 'ai_declaration', errorCode: 'SOHU_AI_DECLARATION_REQUIRED',
+        message: `搜狐号创作声明检查失败，${declarationIssue}。尚未点击发布，请确认已勾选「含有AI生成内容」后再发布。`,
+        url: state.url, pageText: state.text.slice(0, 1000), primaryClicked: false, confirmationClicked: false,
+      };
+    }
     return { status: 'action_required', platform, title, stage: 'publish_click', message: '未能定位或点击主发布按钮', url: state.url, pageText: state.text.slice(0, 1000), primaryClicked: false, confirmationClicked: false };
   }
 

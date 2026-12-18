@@ -32,24 +32,60 @@ function delay(ms: number): Promise<void> {
 
 const SOHU_AI_DECLARATION_LABEL = '含有AI生成内容';
 
-function aiDeclarationStateScript(scroll = false): string {
+interface SohuDeclarationState {
+  found: boolean;
+  selected: boolean;
+}
+
+// Re-resolve the live radio on every read. Cover uploads and scrolling can
+// replace the form, and the original click target may no longer be attached.
+function aiDeclarationStateScript(select = false, useLabel = false): string {
   return `(() => {
-    const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
-    const visible = (element) => element instanceof HTMLElement && (() => { const rect = element.getBoundingClientRect(); const style = getComputedStyle(element); return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden'; })();
-    const text = [...document.querySelectorAll('label.el-radio')].filter(visible).find((element) => normalize(element.textContent) === ${JSON.stringify(SOHU_AI_DECLARATION_LABEL)});
-    const root = text;
-    if (!(root instanceof HTMLElement)) return { found: false, selected: false, point: null, label: '' };
-    const input = root.matches('input[type="radio"]') ? root : root.querySelector('input[type="radio"]');
-    const selected = (input instanceof HTMLInputElement && input.checked) || root.getAttribute('aria-checked') === 'true' || /(?:^|\\s)(?:is-checked|checked|selected|active)(?:\\s|$)/.test(String(root.className || ''));
-    if (${scroll}) root.scrollIntoView({ block: 'center', inline: 'nearest' });
-    const target = root.querySelector('.el-radio__inner') || root;
-    const rect = target.getBoundingClientRect();
-    return { found: true, selected, point: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }, label: normalize(text?.textContent) };
+    const normalize = (value) => String(value || '').replace(/[\\s\\u200B-\\u200D\\uFEFF]+/g, '');
+    const matches = [...document.querySelectorAll('label.el-radio, label:has(input[type="radio"]), [role="radio"]')].filter((element) => {
+      if (!(element instanceof HTMLElement) || element.closest('[contenteditable="true"],.ql-editor,.ProseMirror')) return false;
+      const label = element.querySelector('.el-radio__label')?.textContent ?? element.textContent;
+      if ((normalize(label) || normalize(element.getAttribute('aria-label'))) !== ${JSON.stringify(SOHU_AI_DECLARATION_LABEL)}) return false;
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+    });
+    const candidates = matches.filter(element => !matches.some(other => other !== element && other.contains(element)));
+    if (candidates.length !== 1) return { found: false, selected: false };
+    const root = candidates[0];
+    if (${select}) root.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    const input = root.querySelector('input[type="radio"]');
+    const aria = root.getAttribute('aria-checked');
+    const disabled = input?.disabled || root.matches('.is-disabled,[aria-disabled="true"]');
+    const checked = input instanceof HTMLInputElement
+      ? input.checked && aria !== 'false'
+      : aria === 'true' || (aria === null && root.classList.contains('is-checked'));
+    if (${select} && !checked && !disabled) {
+      const target = ${useLabel} ? root : root.querySelector('.el-radio__inner') || input || root;
+      target.click();
+    }
+    return { found: true, selected: checked && !disabled };
   })()`;
 }
 
-export function buildSohuAiDeclarationStateScriptForTest(scroll = false): string {
-  return aiDeclarationStateScript(scroll);
+export function buildSohuAiDeclarationStateScriptForTest(select = false): string {
+  return aiDeclarationStateScript(select);
+}
+
+export async function readSohuDeclaration(webContents: WebContents): Promise<SohuDeclarationState> {
+  return webContents.executeJavaScript(aiDeclarationStateScript());
+}
+
+export async function ensureSohuDeclaration(webContents: WebContents): Promise<SohuDeclarationState> {
+  // Never rely on the click itself as proof. Allow delayed mounts and Vue
+  // updates, and try the label if clicking the inner control had no effect.
+  let state: SohuDeclarationState = { found: false, selected: false };
+  for (let attempt = 0; attempt < 4 && !state.selected; attempt++) {
+    await webContents.executeJavaScript(aiDeclarationStateScript(true, attempt % 2 === 1), true);
+    await delay(300 + attempt * 200);
+    state = await readSohuDeclaration(webContents);
+  }
+  return state;
 }
 
 async function clickPoint(webContents: WebContents, point: { x: number; y: number }): Promise<void> {
@@ -305,19 +341,6 @@ async function sohuFillDiagnostics(webContents: WebContents): Promise<Record<str
   }
 }
 
-async function applyOptionalSettings(webContents: WebContents): Promise<{ summaryClicked: boolean; summaryGenerated: boolean; summaryUnavailable: boolean; aiContentFound: boolean; aiContentSelected: boolean }> {
-  let ai = await webContents.executeJavaScript(aiDeclarationStateScript(true));
-  for (let attempt = 0; ai.found && !ai.selected && attempt < 3; attempt += 1) {
-    await delay(350 + attempt * 250);
-    ai = await webContents.executeJavaScript(aiDeclarationStateScript(true));
-    if (ai.selected) break;
-    if (ai.point) await clickPoint(webContents, ai.point);
-    await delay(700 + attempt * 300);
-    ai = await webContents.executeJavaScript(aiDeclarationStateScript(false));
-  }
-  return { summaryClicked: false, summaryGenerated: false, summaryUnavailable: false, aiContentFound: ai.found, aiContentSelected: ai.selected };
-}
-
 export async function fillSohuDraft(webContents: WebContents, title: string, html: string, coverPath = ''): Promise<SohuDraftFillResult> {
   try {
     await ensureSohuEditor(webContents);
@@ -343,17 +366,21 @@ export async function fillSohuDraft(webContents: WebContents, title: string, htm
   const beforeSettings = await webContents.executeJavaScript(contentScript(title, html, false));
   if (!beforeSettings.titleFilled || !beforeSettings.bodyFilled) throw new Error(`SOHU_CONTENT_NOT_STABLE_BEFORE_SETTINGS: title=${beforeSettings.titleFilled}, body=${beforeSettings.bodyFilled}`);
   if (!beforeSettings.formatVerification.preserved) throw new Error(`SOHU_FORMAT_DEGRADED: 搜狐号编辑器未保留${beforeSettings.formatVerification.degradedBlocks.join('、')}`);
-  const optional = await applyOptionalSettings(webContents);
   const cover = await fillArticleCover(webContents, 'sohu', coverPath);
+  await ensureSohuDeclaration(webContents);
   const stableContent = await webContents.executeJavaScript(contentScript(title, html, false));
   if (!stableContent.titleFilled || !stableContent.bodyFilled) throw new Error(`SOHU_CONTENT_NOT_STABLE: title=${stableContent.titleFilled}, body=${stableContent.bodyFilled}`);
   if (!stableContent.formatVerification.preserved) throw new Error(`SOHU_FORMAT_DEGRADED: 搜狐号编辑器未保留${stableContent.formatVerification.degradedBlocks.join('、')}`);
   const finalState = await webContents.executeJavaScript(`(() => {
     const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim(); const visible = (element) => element instanceof HTMLElement && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0;
     const publishButtonDetected = [...document.querySelectorAll('li.publish-report-btn,li[report-attr],button,[role="button"]')].filter(visible).some((element) => { const text = normalize(element.textContent); return text === '发布' && !text.includes('定时发布') && !element.hasAttribute('disabled'); });
-    const ai = [...document.querySelectorAll('label.el-radio')].filter(visible).find((element) => normalize(element.textContent) === ${JSON.stringify(SOHU_AI_DECLARATION_LABEL)}); if (ai instanceof HTMLElement) ai.scrollIntoView({ block: 'center' });
     return { publishButtonDetected, url: location.href };
   })()`);
   await delay(500);
-  return { ...content, ...stableContent, ...optional, ...cover, ...finalState };
+  const ai = await readSohuDeclaration(webContents);
+  return {
+    ...content, ...stableContent, ...cover, ...finalState,
+    summaryClicked: false, summaryGenerated: false, summaryUnavailable: false,
+    aiContentFound: ai.found, aiContentSelected: ai.selected,
+  };
 }
